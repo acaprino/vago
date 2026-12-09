@@ -9,8 +9,10 @@
 //! skipped rather than guessed.
 
 use serde::Deserialize;
-use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::collections::{BTreeMap, HashSet};
+use std::error::Error;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -30,6 +32,36 @@ pub const HARNESS_IDS: &[&str] = &[
 
 /// The embedded catalog JSON as shipped with `vago-core`.
 const CATALOG_JSON: &str = include_str!("../catalog/harnesses.json");
+
+/// Errors returned when parsing or validating a harness catalog JSON document.
+#[derive(Debug)]
+pub enum CatalogError {
+    /// JSON deserialization failed.
+    Json(serde_json::Error),
+    /// A catalog entry declared an empty `id`.
+    EmptyId,
+    /// Two catalog entries declared the same `id`.
+    DuplicateId(String),
+}
+
+impl fmt::Display for CatalogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Json(err) => err.fmt(f),
+            Self::EmptyId => f.write_str("harness catalog entry has an empty id"),
+            Self::DuplicateId(id) => write!(f, "duplicate harness catalog id: {id}"),
+        }
+    }
+}
+
+impl Error for CatalogError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Json(err) => Some(err),
+            Self::EmptyId | Self::DuplicateId(_) => None,
+        }
+    }
+}
 
 /// Parsed program catalog.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -90,13 +122,15 @@ pub struct Locations {
 }
 
 impl Locations {
-    /// Candidate list for `platform` (`"windows"`, `"macos"`, else `"linux"`).
+    /// Candidate list for `platform` (`"windows"`, `"macos"`, or `"linux"`).
+    /// Returns an empty slice for unrecognized platform keys.
     #[must_use]
     pub fn on(&self, platform: &str) -> &[String] {
         match platform {
             "windows" => &self.windows,
             "macos" => &self.macos,
-            _ => &self.linux,
+            "linux" => &self.linux,
+            _ => &[],
         }
     }
 }
@@ -145,15 +179,17 @@ pub struct PlatformDefault {
 }
 
 impl PlatformDefault {
-    /// Return the platform-specific override when set, otherwise `fallback`.
+    /// Return the platform-specific override when set (`"windows"`, `"macos"`, or `"linux"`),
+    /// otherwise `fallback`.
     #[must_use]
     pub fn on<'a>(&'a self, platform: &str, fallback: &'a str) -> &'a str {
         let own = match platform {
-            "windows" => &self.windows,
-            "macos" => &self.macos,
-            _ => &self.linux,
+            "windows" => self.windows.as_deref(),
+            "macos" => self.macos.as_deref(),
+            "linux" => self.linux.as_deref(),
+            _ => None,
         };
-        own.as_deref().unwrap_or(fallback)
+        own.unwrap_or(fallback)
     }
 }
 
@@ -217,9 +253,21 @@ pub const fn platform() -> &'static str {
     }
 }
 
-/// Parse a catalog JSON document. Unknown harness ids parse cleanly into [`Entry::id`].
-pub fn parse_catalog(json: &str) -> Result<Catalog, serde_json::Error> {
-    serde_json::from_str(json)
+/// Parse and validate a catalog JSON document.
+///
+/// Unknown harness ids parse cleanly into [`Entry::id`]; empty or duplicate ids are rejected.
+pub fn parse_catalog(json: &str) -> Result<Catalog, CatalogError> {
+    let catalog: Catalog = serde_json::from_str(json).map_err(CatalogError::Json)?;
+    let mut seen = HashSet::with_capacity(catalog.harnesses.len());
+    for entry in &catalog.harnesses {
+        if entry.id.is_empty() {
+            return Err(CatalogError::EmptyId);
+        }
+        if !seen.insert(entry.id.as_str()) {
+            return Err(CatalogError::DuplicateId(entry.id.clone()));
+        }
+    }
+    Ok(catalog)
 }
 
 /// Return the embedded catalog, parsed once at first access.
@@ -313,17 +361,29 @@ pub fn config_env(id: &str) -> Option<&'static str> {
     entry(id)?.config.as_ref()?.env.as_deref()
 }
 
+/// Deterministic variant of [`config_root`] taking an explicit environment override value,
+/// platform key, and expansion variables.
+#[must_use]
+pub fn config_root_with(
+    id: &str,
+    env_value: Option<&OsStr>,
+    platform: &str,
+    vars: &Vars,
+) -> Option<(PathBuf, &'static str)> {
+    if config_env(id).is_some()
+        && let Some(value) = env_value.filter(|value| !value.is_empty())
+    {
+        return Some((PathBuf::from(value), "environment"));
+    }
+    config_default_on(id, platform, vars).map(|path| (path, "default"))
+}
+
 /// Resolve a harness's configuration folder on this machine and report its source:
 /// `"environment"` when [`config_env`] is set to a non-empty value, else `"default"`.
 #[must_use]
 pub fn config_root(id: &str) -> Option<(PathBuf, &'static str)> {
-    let set = config_env(id)
-        .and_then(std::env::var_os)
-        .filter(|value| !value.is_empty());
-    match set {
-        Some(value) => Some((PathBuf::from(value), "environment")),
-        None => config_default_with(id, &Vars::from_env()).map(|path| (path, "default")),
-    }
+    let env_value = config_env(id).and_then(std::env::var_os);
+    config_root_with(id, env_value.as_deref(), platform(), &Vars::from_env())
 }
 
 /// Official npm package name for `id`, if distributed through npm.
@@ -627,5 +687,142 @@ mod tests {
                 .env
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn every_embedded_template_expands_across_all_harnesses_and_platforms() {
+        let v = vars();
+        for id in HARNESS_IDS {
+            let item = entry(id).expect("known harness id");
+            for plat in ["windows", "macos", "linux"] {
+                let raw_locations = item.binary.locations.on(plat);
+                assert!(
+                    raw_locations.iter().all(|loc| !loc.is_empty()),
+                    "{id} {plat} has empty location"
+                );
+                assert!(
+                    item.binary
+                        .beside_store
+                        .on(plat)
+                        .iter()
+                        .all(|loc| !loc.is_empty()),
+                    "{id} {plat} has empty beside_store entry"
+                );
+                let expanded = binary_candidates_with(id, plat, &v);
+                assert_eq!(
+                    expanded.len(),
+                    raw_locations.len(),
+                    "{id} {plat} dropped a location during expansion"
+                );
+                assert!(
+                    home_default_on(id, plat, &v).is_some(),
+                    "{id} {plat} home default failed to expand"
+                );
+                assert_eq!(
+                    config_default_on(id, plat, &v).is_some(),
+                    item.config.is_some(),
+                    "{id} {plat} config default mismatch"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_platform_returns_empty_locations_and_fallback_default() {
+        let v = vars();
+        assert!(binary_candidates_with("claude_code", "win32", &v).is_empty());
+        assert!(engines_beside_store("claude_code", "darwin").is_empty());
+        assert_eq!(
+            home_default_on("hermes", "win32", &v),
+            Some(PathBuf::from("/home/user/.hermes"))
+        );
+    }
+
+    #[test]
+    fn parse_catalog_rejects_empty_and_duplicate_ids() {
+        let empty = r#"{
+            "schema": "vago.harness-catalog/1",
+            "harnesses": [{
+                "id": "",
+                "display": "Bad",
+                "binary": { "name": "bad", "locations": {} },
+                "home": { "default": "{home}/.bad" }
+            }]
+        }"#;
+        let err = parse_catalog(empty).expect_err("empty id must fail");
+        assert!(matches!(err, CatalogError::EmptyId));
+        assert!(!err.to_string().is_empty());
+
+        let dup = r#"{
+            "schema": "vago.harness-catalog/1",
+            "harnesses": [
+                {
+                    "id": "dup",
+                    "display": "First",
+                    "binary": { "name": "a", "locations": {} },
+                    "home": { "default": "{home}/.a" }
+                },
+                {
+                    "id": "dup",
+                    "display": "Second",
+                    "binary": { "name": "b", "locations": {} },
+                    "home": { "default": "{home}/.b" }
+                }
+            ]
+        }"#;
+        let dup_err = parse_catalog(dup).expect_err("duplicate id must fail");
+        assert!(matches!(dup_err, CatalogError::DuplicateId(ref id) if id == "dup"));
+        assert!(dup_err.to_string().contains("dup"));
+
+        let json_err = parse_catalog("not json").expect_err("invalid json must fail");
+        assert!(matches!(json_err, CatalogError::Json(_)));
+        assert!(json_err.source().is_some());
+    }
+
+    #[test]
+    fn config_root_with_handles_env_override_empty_fallback_and_unset() {
+        let v = vars();
+        assert_eq!(
+            config_root_with("claude_code", Some(OsStr::new("/custom")), "linux", &v),
+            Some((PathBuf::from("/custom"), "environment"))
+        );
+        assert_eq!(
+            config_root_with("claude_code", Some(OsStr::new("")), "linux", &v),
+            Some((PathBuf::from("/home/user/.claude"), "default"))
+        );
+        assert_eq!(
+            config_root_with("claude_code", None, "linux", &v),
+            Some((PathBuf::from("/home/user/.claude"), "default"))
+        );
+        // OpenCode has no dedicated config_env variable, so an override value is ignored.
+        let xdg = Vars {
+            xdg_config_home: Some(PathBuf::from("/xdg-cfg")),
+            ..vars()
+        };
+        assert_eq!(
+            config_root_with("opencode", Some(OsStr::new("/ignored")), "linux", &xdg),
+            Some((PathBuf::from("/xdg-cfg/opencode"), "default"))
+        );
+        assert_eq!(
+            config_root_with("deepseek_harness", None, "linux", &v),
+            None
+        );
+        assert_eq!(config_root_with("unknown", None, "linux", &v), None);
+    }
+
+    #[test]
+    fn expand_handles_multiple_tokens_and_missing_xdg_fallbacks() {
+        let multi = Vars {
+            home: Some(PathBuf::from("/base")),
+            app_data: Some(PathBuf::from("nested")),
+            ..Vars::default()
+        };
+        assert_eq!(
+            expand("{home}/{app_data}/tool", &multi),
+            Some(PathBuf::from("/base/nested/tool"))
+        );
+        assert!(expand("{xdg_data_home}/opencode", &Vars::default()).is_none());
+        assert!(expand("{xdg_config_home}/opencode", &Vars::default()).is_none());
+        assert!(expand("{}/x", &multi).is_none());
     }
 }

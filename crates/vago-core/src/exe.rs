@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 /// Default timeout for probing `<program> --version`.
 pub const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum stdout bytes retained from `<program> --version`; excess bytes are drained and
+/// discarded so noisy binaries cannot exhaust memory or stall on a full pipe.
+const MAX_VERSION_OUTPUT: usize = 64 * 1024;
+
+/// Default Windows executable extensions used when `PATHEXT` is absent or in deterministic lookups.
+const DEFAULT_WINDOWS_PATHEXT: &[&str] = &[".EXE", ".CMD", ".BAT"];
+
 /// How long to keep draining stdout after a `--version` probe exits, in case a child process
 /// inherited the pipe.
 const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
@@ -52,8 +59,9 @@ pub fn resolve_source(
 ) -> Option<(String, Source)> {
     let name = binary_name(harness)?;
     let env = env_var
-        .and_then(|var| std::env::var(var).ok())
-        .filter(|value| !value.is_empty());
+        .and_then(std::env::var_os)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_string_lossy().into_owned());
     let well_known = catalog::binary_candidates(harness)
         .into_iter()
         .find(|path| path.is_file());
@@ -61,6 +69,9 @@ pub fn resolve_source(
 }
 
 /// Deterministic variant of [`resolve_source`] that reads no process environment.
+///
+/// When `platform` is `"windows"` and the catalog binary name has no extension, searches using
+/// the default Windows extensions (`.EXE`, `.CMD`, `.BAT`) without reading `PATHEXT`.
 #[must_use]
 pub fn resolve_source_with(
     harness: &str,
@@ -71,8 +82,12 @@ pub fn resolve_source_with(
     vars: &catalog::Vars,
 ) -> Option<(String, Source)> {
     let name = binary_name(harness)?;
-    let env = env.filter(|value| !value.is_empty());
-    let found_on_path = path_env.and_then(|path| on_path_in(name, path));
+    let extensions: &[&str] = if platform == "windows" && Path::new(name).extension().is_none() {
+        DEFAULT_WINDOWS_PATHEXT
+    } else {
+        &[""]
+    };
+    let found_on_path = path_env.and_then(|path| on_path_with_extensions(name, path, extensions));
     let well_known = catalog::binary_candidates_with(harness, platform, vars)
         .into_iter()
         .find(|path| path.is_file());
@@ -113,16 +128,33 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
     on_path_in(name, &std::env::var_os("PATH")?)
 }
 
-/// Find `name` inside an explicit `PATH` value.
+/// Find `name` inside an explicit `PATH` value using the host platform's executable extensions
+/// (`PATHEXT` on Windows when `name` has no extension).
 ///
-/// Empty and relative entries are skipped so a stray file in the current working directory is
-/// never treated as an installed program.
+/// Empty and relative `PATH` entries are skipped so a stray file in the current working directory
+/// is never treated as an installed program. Names containing path separators or traversal
+/// segments return `None`.
 #[must_use]
 pub fn on_path_in(name: &str, path: &OsStr) -> Option<PathBuf> {
-    let extensions = path_extensions(name);
+    let owned = path_extensions_from_env(name);
+    let extensions: Vec<&str> = owned.iter().map(String::as_str).collect();
+    on_path_with_extensions(name, path, &extensions)
+}
+
+/// Deterministic variant of [`on_path_in`] that reads no process environment and tries only the
+/// caller-supplied `extensions`.
+#[must_use]
+pub fn on_path_with_extensions(name: &str, path: &OsStr, extensions: &[&str]) -> Option<PathBuf> {
+    if !is_safe_segment(name) || extensions.is_empty() {
+        return None;
+    }
+    let filenames: Vec<String> = extensions
+        .iter()
+        .map(|extension| format!("{name}{extension}"))
+        .collect();
     for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
-        for extension in &extensions {
-            let candidate = dir.join(format!("{name}{extension}"));
+        for filename in &filenames {
+            let candidate = dir.join(filename);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -131,11 +163,12 @@ pub fn on_path_in(name: &str, path: &OsStr) -> Option<PathBuf> {
     None
 }
 
-fn path_extensions(name: &str) -> Vec<String> {
+fn path_extensions_from_env(name: &str) -> Vec<String> {
     if cfg!(windows) && Path::new(name).extension().is_none() {
-        let from_env: Vec<String> = std::env::var("PATHEXT")
+        let from_env: Vec<String> = std::env::var_os("PATHEXT")
             .map(|value| {
                 value
+                    .to_string_lossy()
                     .split(';')
                     .filter(|ext| !ext.is_empty())
                     .map(str::to_string)
@@ -143,7 +176,10 @@ fn path_extensions(name: &str) -> Vec<String> {
             })
             .unwrap_or_default();
         if from_env.is_empty() {
-            vec![".EXE".into(), ".CMD".into(), ".BAT".into()]
+            DEFAULT_WINDOWS_PATHEXT
+                .iter()
+                .map(|ext| (*ext).to_string())
+                .collect()
         } else {
             from_env
         }
@@ -152,20 +188,29 @@ fn path_extensions(name: &str) -> Vec<String> {
     }
 }
 
+/// Deterministic variant of [`spawnable`] resolving a bare name against an explicit `PATH` value.
+#[must_use]
+pub fn spawnable_in(program: &str, path: &OsStr) -> String {
+    let candidate = Path::new(program);
+    if candidate.components().count() == 1
+        && candidate.extension().is_none()
+        && let Some(found) = on_path_in(program, path)
+    {
+        return found.to_string_lossy().into_owned();
+    }
+    program.to_string()
+}
+
 /// Return a spawnable program string for `Command::new`.
 ///
 /// A bare name (single component, no extension) is resolved via [`on_path`] (`PATHEXT` included)
 /// because `Command::new("pi")` on Windows only finds `.exe` and misses npm's `pi.cmd`.
 #[must_use]
 pub fn spawnable(program: &str) -> String {
-    let path = Path::new(program);
-    if path.components().count() == 1
-        && path.extension().is_none()
-        && let Some(found) = on_path(program)
-    {
-        return found.to_string_lossy().into_owned();
+    match std::env::var_os("PATH") {
+        Some(path) => spawnable_in(program, &path),
+        None => program.to_string(),
     }
-    program.to_string()
 }
 
 /// Whether `program` is a Windows batch launcher (`.cmd` or `.bat`).
@@ -197,6 +242,8 @@ pub fn first_version(text: &str) -> Option<String> {
 ///
 /// Supports Windows npm `.cmd`/`.bat` shims referencing `node_modules/<pkg>` beside the shim,
 /// and symlinks or binaries residing inside `node_modules/<pkg>` (scoped or unscoped).
+/// On Windows, pass a bare command name through [`spawnable`] first so `.cmd`/`.bat` shims are
+/// resolved to their file path on disk.
 #[must_use]
 pub fn package_version(program: &Path) -> Option<String> {
     let dir = package_dir_of(program)?;
@@ -208,18 +255,19 @@ pub fn package_version(program: &Path) -> Option<String> {
 }
 
 fn package_dir_of(program: &Path) -> Option<PathBuf> {
-    if is_batch(&program.to_string_lossy()) {
+    let real = std::fs::canonicalize(program).ok()?;
+    if is_batch(&real.to_string_lossy()) {
         // `"%dp0%\node_modules\@scope\name\dist\cli.js" %*`, beside the shim.
-        let text = std::fs::read_to_string(program).ok()?;
-        let at = text.find("node_modules")? + "node_modules".len();
-        let mut names = text[at..]
+        let text = std::fs::read_to_string(&real).ok()?;
+        let tail = find_node_modules_tail(&text)?;
+        let mut names = tail
             .split(['\\', '/', '"', ' ', '\r', '\n'])
             .filter(|part| !part.is_empty());
         let first = names.next()?;
         if !is_safe_segment(first) {
             return None;
         }
-        let mut dir = program.parent()?.join("node_modules").join(first);
+        let mut dir = real.parent()?.join("node_modules").join(first);
         if first.starts_with('@') {
             let second = names.next()?;
             if !is_safe_segment(second) {
@@ -227,13 +275,36 @@ fn package_dir_of(program: &Path) -> Option<PathBuf> {
             }
             dir = dir.join(second);
         }
-        return in_node_modules(&dir).filter(|dir| dir.is_dir());
+        let canonical_dir = std::fs::canonicalize(&dir).ok()?;
+        return in_node_modules(&canonical_dir).filter(|dir| dir.is_dir());
     }
-    let real = std::fs::canonicalize(program).ok()?;
     real.ancestors()
         .skip(1)
         .take(8)
         .find_map(|dir| in_node_modules(dir).filter(|dir| dir.join("package.json").is_file()))
+}
+
+fn find_node_modules_tail(text: &str) -> Option<&str> {
+    const NEEDLE: &str = "node_modules";
+    let mut offset = 0;
+    while let Some(rel) = text[offset..].find(NEEDLE) {
+        let start = offset + rel;
+        let end = start + NEEDLE.len();
+        let valid_before = start == 0
+            || matches!(
+                text.as_bytes()[start - 1],
+                b'\\' | b'/' | b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n'
+            );
+        let valid_after = text
+            .as_bytes()
+            .get(end)
+            .is_some_and(|byte| matches!(*byte, b'\\' | b'/'));
+        if valid_before && valid_after {
+            return Some(&text[end + 1..]);
+        }
+        offset = end;
+    }
+    None
 }
 
 fn is_safe_segment(segment: &str) -> bool {
@@ -255,6 +326,9 @@ fn in_node_modules(dir: &Path) -> Option<PathBuf> {
 
 /// Probe `program --version` with the default [`VERSION_TIMEOUT`] and parse the first version
 /// token from stdout.
+///
+/// On Windows, pass a bare command name through [`spawnable`] first so `.cmd`/`.bat` shims are
+/// resolved.
 #[must_use]
 pub fn probe_version(program: &Path) -> Option<String> {
     probe_version_with_timeout(program, VERSION_TIMEOUT)
@@ -262,6 +336,10 @@ pub fn probe_version(program: &Path) -> Option<String> {
 
 /// Probe `program --version` with an explicit deadline, killing the child if it does not finish
 /// in time.
+///
+/// On Windows, pass a bare command name through [`spawnable`] first so `.cmd`/`.bat` shims are
+/// resolved. A `timeout` that overflows [`Instant`] (such as [`Duration::MAX`]) waits without a
+/// deadline.
 #[must_use]
 pub fn probe_version_with_timeout(program: &Path, timeout: Duration) -> Option<String> {
     let mut command = Command::new(program);
@@ -320,7 +398,9 @@ fn hide_console_window(_command: &mut Command) {}
 
 #[cfg(windows)]
 fn kill_child(child: &mut Child) {
-    // A Windows `.cmd` launcher runs under `cmd.exe`, so terminate its process tree first.
+    // A Windows `.cmd` launcher runs under `cmd.exe`, so terminate its process tree first,
+    // bounding how long we wait on `taskkill.exe` so cleanup cannot block indefinitely.
+    const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
     let taskkill = std::env::var_os("SystemRoot")
         .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
         .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
@@ -330,12 +410,27 @@ fn kill_child(child: &mut Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     hide_console_window(&mut cmd);
-    let _ = cmd.status();
+    if let Ok(mut killer) = cmd.spawn() {
+        let deadline = Instant::now() + TASKKILL_TIMEOUT;
+        loop {
+            match killer.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = killer.kill();
+                    let _ = killer.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
     let _ = child.kill();
 }
 
 #[cfg(not(windows))]
 fn kill_child(child: &mut Child) {
+    // shortcut: kills only the direct child without libc process-group signals; upgrade if
+    // non-exec shell wrappers leave hanging grandchildren on Unix.
     let _ = child.kill();
 }
 
@@ -349,13 +444,19 @@ fn drain_pipe(mut pipe: impl Read + Send + 'static) -> DrainedPipe {
     let sink = Arc::clone(&bytes);
     let reader = std::thread::spawn(move || {
         let mut chunk = [0u8; 4096];
-        while let Ok(n) = pipe.read(&mut chunk) {
-            if n == 0 {
-                break;
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let remaining = MAX_VERSION_OUTPUT.saturating_sub(guard.len());
+                    if remaining > 0 {
+                        guard.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
-            sink.lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend_from_slice(&chunk[..n]);
         }
     });
     DrainedPipe { bytes, reader }
@@ -680,6 +781,324 @@ mod tests {
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "timed-out probe must return promptly"
+        );
+    }
+
+    #[test]
+    fn on_path_in_rejects_traversal_and_path_separators() {
+        let dir = TempDir::new("on-path-reject");
+        let path = std::env::join_paths([dir.path()]).expect("join path");
+        assert!(on_path_in("../fake", &path).is_none());
+        assert!(on_path_in("sub/fake", &path).is_none());
+        assert!(on_path_in(".", &path).is_none());
+        assert!(on_path_in("", &path).is_none());
+    }
+
+    #[test]
+    fn resolve_source_with_enforces_precedence_on_disk_and_windows_extensions() {
+        let dir = TempDir::new("resolve-precedence");
+        let path_dir = dir.join("path-bin");
+        let well_known_dir = dir.join("home").join(".local").join("bin");
+        std::fs::create_dir_all(&path_dir).expect("create path dir");
+        std::fs::create_dir_all(&well_known_dir).expect("create well-known dir");
+        let on_path_bin = path_dir.join("claude");
+        let well_known_bin = well_known_dir.join("claude");
+        std::fs::write(&on_path_bin, "").expect("write path bin");
+        std::fs::write(&well_known_bin, "").expect("write well-known bin");
+
+        let vars = catalog::Vars {
+            home: Some(dir.join("home")),
+            ..catalog::Vars::default()
+        };
+        let path_env = std::env::join_paths([&path_dir]).expect("join path");
+
+        // PATH beats WellKnown when both exist on disk.
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            None,
+            None,
+            Some(path_env.as_os_str()),
+            "linux",
+            &vars,
+        )
+        .expect("resolve path over well-known");
+        assert_eq!(PathBuf::from(found), on_path_bin);
+        assert_eq!(source, Source::Path);
+
+        // Empty env falls through to PATH; non-empty env wins over PATH.
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            None,
+            Some(String::new()),
+            Some(path_env.as_os_str()),
+            "linux",
+            &vars,
+        )
+        .expect("empty env falls through");
+        assert_eq!(PathBuf::from(found), on_path_bin);
+        assert_eq!(source, Source::Path);
+
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            None,
+            Some("/env/claude".into()),
+            Some(path_env.as_os_str()),
+            "linux",
+            &vars,
+        )
+        .expect("env wins over path");
+        assert_eq!(found, "/env/claude");
+        assert_eq!(source, Source::Env);
+
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            Some("/flag/claude"),
+            Some("/env/claude".into()),
+            Some(path_env.as_os_str()),
+            "linux",
+            &vars,
+        )
+        .expect("override wins over env");
+        assert_eq!(found, "/flag/claude");
+        assert_eq!(source, Source::Override);
+
+        // Nothing on disk falls back to bare command name.
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            None,
+            None,
+            Some(OsStr::new("")),
+            "linux",
+            &catalog::Vars::default(),
+        )
+        .expect("fallback to bare name");
+        assert_eq!(found, "claude");
+        assert_eq!(source, Source::Name);
+
+        // Windows resolution uses default extensions deterministically without reading PATHEXT.
+        let win_path_dir = dir.join("win-bin");
+        std::fs::create_dir_all(&win_path_dir).expect("create win path dir");
+        let win_cmd = win_path_dir.join("claude.CMD");
+        std::fs::write(&win_cmd, "").expect("write win cmd");
+        let win_path_env = std::env::join_paths([&win_path_dir]).expect("join win path");
+        let (found, source) = resolve_source_with(
+            "claude_code",
+            None,
+            None,
+            Some(win_path_env.as_os_str()),
+            "windows",
+            &catalog::Vars::default(),
+        )
+        .expect("windows path resolves .CMD");
+        assert_eq!(PathBuf::from(found), win_cmd);
+        assert_eq!(source, Source::Path);
+    }
+
+    #[test]
+    fn spawnable_in_resolves_bare_names_and_preserves_qualified_or_extensioned() {
+        let dir = TempDir::new("spawnable");
+        let launcher = dir.join(if cfg!(windows) {
+            "mytool.CMD"
+        } else {
+            "mytool"
+        });
+        std::fs::write(&launcher, "").expect("write mytool");
+        let path_env = std::env::join_paths([dir.path()]).expect("join path");
+
+        let resolved = spawnable_in("mytool", &path_env);
+        assert_eq!(PathBuf::from(&resolved), launcher);
+        assert_eq!(spawnable_in("missingtool", &path_env), "missingtool");
+        assert_eq!(spawnable_in("dir/mytool", &path_env), "dir/mytool");
+        assert_eq!(spawnable_in("mytool.exe", &path_env), "mytool.exe");
+        assert_eq!(spawnable_in("", &path_env), "");
+    }
+
+    #[test]
+    fn package_version_handles_scoped_traversal_substrings_direct_binaries_and_bad_json() {
+        let dir = TempDir::new("npm-edge");
+
+        // Second-segment traversal inside a scoped shim is rejected.
+        let escape = dir.join("node_modules").join("escape");
+        std::fs::create_dir_all(&escape).expect("create escape dir");
+        std::fs::write(
+            escape.join("package.json"),
+            r#"{"name":"escape","version":"1.0.0","bin":"cli.js"}"#,
+        )
+        .expect("write escape package.json");
+        let scoped_bad = dir.join("scoped-bad.cmd");
+        std::fs::write(
+            &scoped_bad,
+            r#"node "%dp0%\node_modules\@scope\..\escape\cli.js""#,
+        )
+        .expect("write scoped-bad shim");
+        assert_eq!(package_version(&scoped_bad), None);
+
+        // Substring `my_node_modules_dir` alone does not match, and before a real path is skipped.
+        let fake_only = dir.join("fake-only.cmd");
+        std::fs::write(&fake_only, "set my_node_modules_dir=escape\r\n").expect("write fake-only");
+        assert_eq!(package_version(&fake_only), None);
+
+        let after_comment = dir.join("after-comment.cmd");
+        std::fs::write(
+            &after_comment,
+            "rem my_node_modules_dir\r\nnode \"%dp0%\\node_modules\\escape\\cli.js\" %*\r\n",
+        )
+        .expect("write after-comment");
+        assert_eq!(package_version(&after_comment).as_deref(), Some("1.0.0"));
+
+        // Direct non-symlink binary inside node_modules/@scope/pkg/bin/exe.
+        let claude_bin = dir
+            .join("node_modules")
+            .join("@anthropic-ai")
+            .join("claude-code")
+            .join("bin");
+        std::fs::create_dir_all(&claude_bin).expect("create claude bin");
+        std::fs::write(
+            claude_bin
+                .parent()
+                .expect("pkg root")
+                .join("package.json"),
+            r#"{"name":"@anthropic-ai/claude-code","version":"2.1.340","bin":{"claude":"bin/claude.exe"}}"#,
+        )
+        .expect("write claude package.json");
+        let claude_exe = claude_bin.join("claude.exe");
+        std::fs::write(&claude_exe, "native binary").expect("write claude.exe");
+        assert_eq!(package_version(&claude_exe).as_deref(), Some("2.1.340"));
+
+        // Malformed JSON and non-string version return None.
+        let bad_json_pkg = dir.join("node_modules").join("bad-json");
+        std::fs::create_dir_all(&bad_json_pkg).expect("create bad-json");
+        std::fs::write(bad_json_pkg.join("package.json"), "{not valid json")
+            .expect("write bad json");
+        let bad_json_shim = dir.join("bad-json.cmd");
+        std::fs::write(
+            &bad_json_shim,
+            r#"node "%dp0%\node_modules\bad-json\cli.js""#,
+        )
+        .expect("write bad-json shim");
+        assert_eq!(package_version(&bad_json_shim), None);
+
+        let num_ver_pkg = dir.join("node_modules").join("num-ver");
+        std::fs::create_dir_all(&num_ver_pkg).expect("create num-ver");
+        std::fs::write(
+            num_ver_pkg.join("package.json"),
+            r#"{"name":"num-ver","version":123,"bin":"cli.js"}"#,
+        )
+        .expect("write num-ver json");
+        let num_ver_shim = dir.join("num-ver.cmd");
+        std::fs::write(&num_ver_shim, r#"node "%dp0%\node_modules\num-ver\cli.js""#)
+            .expect("write num-ver shim");
+        assert_eq!(package_version(&num_ver_shim), None);
+
+        // Non-existent relative shim returns None cleanly.
+        assert_eq!(
+            package_version(Path::new("definitely-missing-vago-shim.cmd")),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_version_rejects_cmd_shim_symlink_escaping_node_modules() {
+        let dir = TempDir::new("npm-escape-link");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::fs::write(
+            outside.join("package.json"),
+            r#"{"name":"outside","version":"6.6.6","bin":"cli.js"}"#,
+        )
+        .expect("write outside package.json");
+        let nm = dir.join("node_modules");
+        std::fs::create_dir_all(&nm).expect("create node_modules");
+        std::os::unix::fs::symlink(&outside, nm.join("escaped")).expect("symlink outside");
+        let shim = dir.join("escaped.cmd");
+        std::fs::write(&shim, r#"node "%dp0%\node_modules\escaped\cli.js""#)
+            .expect("write escaped shim");
+        assert_eq!(package_version(&shim), None);
+    }
+
+    #[test]
+    fn drain_pipe_retries_interrupted_and_caps_output_while_draining() {
+        struct FlakyReader {
+            interrupted_once: bool,
+            payload: &'static [u8],
+            pos: usize,
+        }
+
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "simulated EINTR",
+                    ));
+                }
+                let rem = &self.payload[self.pos..];
+                if rem.is_empty() {
+                    return Ok(0);
+                }
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let pipe = drain_pipe(FlakyReader {
+            interrupted_once: false,
+            payload: b"tool v4.2.0\n",
+            pos: 0,
+        });
+        let out = pipe.take(Instant::now() + Duration::from_secs(2));
+        assert_eq!(out, b"tool v4.2.0\n");
+
+        struct LargeReader {
+            remaining: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Read for LargeReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let left = self.remaining.load(Ordering::Relaxed);
+                if left == 0 {
+                    return Ok(0);
+                }
+                let n = left.min(buf.len());
+                buf[..n].fill(b'x');
+                self.remaining.fetch_sub(n, Ordering::Relaxed);
+                Ok(n)
+            }
+        }
+
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(
+            MAX_VERSION_OUTPUT + 32_768,
+        ));
+        let pipe = drain_pipe(LargeReader {
+            remaining: Arc::clone(&remaining),
+        });
+        let out = pipe.take(Instant::now() + Duration::from_secs(2));
+        assert_eq!(out.len(), MAX_VERSION_OUTPUT);
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_version_does_not_hang_when_grandchild_keeps_stdout_open() {
+        let dir = TempDir::new("probe-open-pipe");
+        let script = write_script(
+            dir.path(),
+            "open-pipe",
+            "#!/bin/sh\necho 'faketool 1.2.3'\n(sleep 4) &\nexit 0\n",
+            "@echo off\r\necho faketool 1.2.3\r\n",
+        );
+        let started = Instant::now();
+        assert_eq!(
+            probe_version_with_timeout(&script, Duration::from_secs(5)).as_deref(),
+            Some("1.2.3")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "probe must return after DRAIN_AFTER_EXIT instead of waiting for grandchild"
         );
     }
 }
