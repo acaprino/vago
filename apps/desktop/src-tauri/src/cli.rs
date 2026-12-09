@@ -9,8 +9,8 @@ use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Environment variable overriding the `vago` CLI path during development.
@@ -24,6 +24,13 @@ pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Maximum wait for a CLI command that checks remote version feeds (`list --check-updates`).
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Maximum bytes retained from CLI stdout before refusing runaway output (8 MiB).
+const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum bytes retained from CLI stderr (64 KiB).
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+/// How long to drain stdout/stderr after child exit so inherited grandchild pipes cannot block forever.
+const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
 
 const INSTALLATIONS_SCHEMA: &str = "vago.installations/1";
 const DESCRIPTION_SCHEMA: &str = "vago.description/1";
@@ -55,6 +62,101 @@ pub struct Launcher {
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub env: Vec<(OsString, OsString)>,
+}
+
+struct CapturedPipe {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    truncated: Arc<Mutex<bool>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl CapturedPipe {
+    fn spawn(mut pipe: impl Read + Send + 'static, max_bytes: usize) -> Self {
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let truncated = Arc::new(Mutex::new(false));
+        let sink = Arc::clone(&bytes);
+        let trunc_flag = Arc::clone(&truncated);
+        let reader = std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let mut guard = sink.lock().unwrap_or_else(|p| p.into_inner());
+                        let rem = max_bytes.saturating_sub(guard.len());
+                        if rem > 0 {
+                            guard.extend_from_slice(&chunk[..n.min(rem)]);
+                        }
+                        if n > rem {
+                            *trunc_flag.lock().unwrap_or_else(|p| p.into_inner()) = true;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            bytes,
+            truncated,
+            reader,
+        }
+    }
+
+    fn take(self, deadline: Instant) -> (Vec<u8>, bool) {
+        while !self.reader.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let data = self.bytes.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let truncated = *self.truncated.lock().unwrap_or_else(|p| p.into_inner());
+        (data, truncated)
+    }
+}
+
+#[cfg(windows)]
+fn hide_console_window(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    command.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_command: &mut Command) {}
+
+#[cfg(windows)]
+fn kill_child_tree(child: &mut Child) {
+    const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
+    let taskkill = std::env::var_os("SystemRoot")
+        .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
+        .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+    let mut cmd = Command::new(taskkill);
+    cmd.args(["/PID", &child.id().to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    if let Ok(mut killer) = cmd.spawn() {
+        let deadline = Instant::now() + TASKKILL_TIMEOUT;
+        loop {
+            match killer.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = killer.kill();
+                    let _ = killer.wait();
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(windows))]
+fn kill_child_tree(child: &mut Child) {
+    // shortcut: kills only the direct child without libc process-group signals; upgrade if
+    // non-exec shell wrappers leave hanging grandchildren on Unix.
+    let _ = child.kill();
 }
 
 impl Launcher {
@@ -97,12 +199,7 @@ impl Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
+        hide_console_window(&mut command);
 
         let mut child = command.spawn().map_err(|error| {
             CmdError::failed(
@@ -111,27 +208,19 @@ impl Launcher {
             )
         })?;
 
-        let Some(mut stdout) = child.stdout.take() else {
-            let _ = child.kill();
+        let Some(stdout_pipe) = child.stdout.take() else {
+            kill_child_tree(&mut child);
             let _ = child.wait();
             return Err(CmdError::failed("could not open CLI stdout pipe", None));
         };
-        let Some(mut stderr) = child.stderr.take() else {
-            let _ = child.kill();
+        let Some(stderr_pipe) = child.stderr.take() else {
+            kill_child_tree(&mut child);
             let _ = child.wait();
             return Err(CmdError::failed("could not open CLI stderr pipe", None));
         };
 
-        let out_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
+        let out_pipe = CapturedPipe::spawn(stdout_pipe, MAX_STDOUT_BYTES);
+        let err_pipe = CapturedPipe::spawn(stderr_pipe, MAX_STDERR_BYTES);
 
         let deadline = Instant::now() + timeout;
         let status = loop {
@@ -139,10 +228,11 @@ impl Launcher {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
+                        kill_child_tree(&mut child);
                         let _ = child.wait();
-                        let _ = out_thread.join();
-                        let _ = err_thread.join();
+                        let drain = Instant::now() + DRAIN_AFTER_EXIT;
+                        let _ = out_pipe.take(drain);
+                        let _ = err_pipe.take(drain);
                         return Err(CmdError::failed(
                             format!(
                                 "{} did not finish within {} s",
@@ -155,10 +245,11 @@ impl Launcher {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => {
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
+                    let drain = Instant::now() + DRAIN_AFTER_EXIT;
+                    let _ = out_pipe.take(drain);
+                    let _ = err_pipe.take(drain);
                     return Err(CmdError::failed(
                         format!("could not wait for {}: {error}", self.program.display()),
                         None,
@@ -167,8 +258,9 @@ impl Launcher {
             }
         };
 
-        let stdout_bytes = out_thread.join().unwrap_or_default();
-        let stderr_bytes = err_thread.join().unwrap_or_default();
+        let drain_limit = Instant::now() + DRAIN_AFTER_EXIT;
+        let (stdout_bytes, stdout_truncated) = out_pipe.take(drain_limit);
+        let (stderr_bytes, _) = err_pipe.take(drain_limit);
         let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
         let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
 
@@ -184,6 +276,17 @@ impl Launcher {
             return Err(CmdError::failed(
                 format!("{} failed: {detail}", self.program.display()),
                 status.code(),
+            ));
+        }
+
+        if stdout_truncated {
+            return Err(CmdError::failed(
+                format!(
+                    "{} output exceeded the {} MiB safety limit",
+                    self.program.display(),
+                    MAX_STDOUT_BYTES / (1024 * 1024)
+                ),
+                None,
             ));
         }
 
@@ -253,7 +356,7 @@ impl Cli {
         parse_schema_json(&stdout, &launcher.program, "list", INSTALLATIONS_SCHEMA)
     }
 
-    /// Run `vago describe <target> --json` and return the `vago.description/1` JSON.
+    /// Run `vago describe --json -- <target>` and return the `vago.description/1` JSON.
     pub fn describe_installation(&self, target: &str) -> CmdResult<Value> {
         let trimmed = target.trim();
         if trimmed.is_empty() {
@@ -261,29 +364,39 @@ impl Cli {
         }
         let args = vec![
             OsString::from("describe"),
-            OsString::from(trimmed),
             OsString::from("--json"),
+            OsString::from("--"),
+            OsString::from(trimmed),
         ];
         let launcher = (self.launcher)(args)?;
         let stdout = launcher.run(self.read_timeout)?;
         parse_schema_json(&stdout, &launcher.program, "describe", DESCRIPTION_SCHEMA)
     }
 
-    /// Run `vago scan <folder> --json` and return the `vago.scan/1` JSON.
+    /// Run `vago scan --json -- <folder>` and return the `vago.scan/1` JSON.
     pub fn scan_folder(&self, folder: &str) -> CmdResult<Value> {
-        let trimmed = folder.trim();
+        let trimmed = strip_outer_quotes(folder.trim());
         if trimmed.is_empty() {
             return Err(CmdError::refused("Enter a folder path to scan."));
         }
         let args = vec![
             OsString::from("scan"),
-            OsString::from(trimmed),
             OsString::from("--json"),
+            OsString::from("--"),
+            OsString::from(trimmed),
         ];
         let launcher = (self.launcher)(args)?;
         let stdout = launcher.run(self.read_timeout)?;
         parse_schema_json(&stdout, &launcher.program, "scan", SCAN_SCHEMA)
     }
+}
+
+fn strip_outer_quotes(input: &str) -> &str {
+    input
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map(str::trim)
+        .unwrap_or(input)
 }
 
 fn list_args(harness: Option<&str>, check_updates: bool) -> CmdResult<Vec<OsString>> {
@@ -358,7 +471,6 @@ fn parse_schema_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
     #[cfg(not(windows))]
     fn fake_launcher(mode: &str) -> Launcher {
@@ -510,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn finder_commands_build_expected_cli_args_and_validate_schemas() {
+    fn finder_commands_build_expected_cli_args_strip_quotes_and_validate_schemas() {
         let (list_cli, list_seen) = fake_cli("list_ok", PROBE_TIMEOUT);
         let payload = list_cli.list_installations(Some("codex"), true).unwrap();
         assert_eq!(payload["schema"], INSTALLATIONS_SCHEMA);
@@ -525,28 +637,28 @@ mod tests {
         );
 
         let (desc_cli, desc_seen) = fake_cli("describe_ok", PROBE_TIMEOUT);
-        let desc = desc_cli
-            .describe_installation("claude_code@native")
-            .unwrap();
+        let desc = desc_cli.describe_installation("-dash-target").unwrap();
         assert_eq!(desc["schema"], DESCRIPTION_SCHEMA);
         assert_eq!(
             desc_seen.lock().unwrap().as_slice(),
             &[vec![
                 OsString::from("describe"),
-                OsString::from("claude_code@native"),
                 OsString::from("--json"),
+                OsString::from("--"),
+                OsString::from("-dash-target"),
             ]]
         );
 
         let (scan_cli, scan_seen) = fake_cli("scan_ok", PROBE_TIMEOUT);
-        let scanned = scan_cli.scan_folder("/tmp/portables").unwrap();
+        let scanned = scan_cli.scan_folder(" \"D:\\Portables\" ").unwrap();
         assert_eq!(scanned["schema"], SCAN_SCHEMA);
         assert_eq!(
             scan_seen.lock().unwrap().as_slice(),
             &[vec![
                 OsString::from("scan"),
-                OsString::from("/tmp/portables"),
                 OsString::from("--json"),
+                OsString::from("--"),
+                OsString::from("D:\\Portables"),
             ]]
         );
     }
@@ -559,6 +671,7 @@ mod tests {
             "refused"
         );
         assert_eq!(cli.scan_folder("").unwrap_err().kind, "refused");
+        assert_eq!(cli.scan_folder(" \"\" ").unwrap_err().kind, "refused");
         assert_eq!(
             cli.list_installations(Some("--bad"), false)
                 .unwrap_err()

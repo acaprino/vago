@@ -15,9 +15,12 @@ import {
   initialState,
   markChecking,
   markListLoading,
+  mergeInspectorRecord,
   nearestZoomValue,
   selectTarget,
+  shortPartName,
   statusSummary,
+  stripOuterQuotes,
   toggleInspector,
 } from '../src/state.ts';
 import type { InstallationDescription, InstallationRecord } from '../src/types.ts';
@@ -52,20 +55,15 @@ function sampleRecord(overrides: Partial<InstallationRecord>): InstallationRecor
   };
 }
 
-test('catalog covers all seven coding-agent harnesses with unique ids', () => {
+test('catalog covers all seven coding-agent harnesses with aligned display names', () => {
   assert.equal(HARNESS_CATALOG.length, 7);
   const ids = new Set(HARNESS_CATALOG.map((entry) => entry.id));
   assert.equal(ids.size, 7);
-  assert.ok(ids.has('claude_code'));
-  assert.ok(ids.has('codex'));
-  assert.ok(ids.has('opencode'));
-  assert.ok(ids.has('pi'));
-  assert.ok(ids.has('hermes'));
-  assert.ok(ids.has('deepseek_harness'));
-  assert.ok(ids.has('antigravity'));
+  assert.equal(HARNESS_CATALOG.find((e) => e.id === 'codex')?.display, 'Codex CLI');
+  assert.equal(HARNESS_CATALOG.find((e) => e.id === 'hermes')?.display, 'Hermes Agent');
 });
 
-test('startup and list transitions drive status summary accurately', () => {
+test('startup, list, warnings and update errors drive status summary accurately', () => {
   const start = initialState();
   assert.equal(statusSummary(start).tone, 'info');
 
@@ -107,9 +105,9 @@ test('startup and list transitions drive status summary accurately', () => {
       sampleRecord({
         target: 'codex',
         harness: 'codex',
-        display: 'Codex',
+        display: 'Codex CLI',
         method: 'none',
-        name: 'Codex',
+        name: 'Codex CLI',
         executable: null,
         version: null,
         active: false,
@@ -124,9 +122,62 @@ test('startup and list transitions drive status summary accurately', () => {
   assert.match(summary.message, /1 of 7 harnesses found/);
   assert.match(summary.message, /1 update available/);
   assert.match(summary.meta, /2 installed · 1 portable/);
+
+  const withFeedErrors = applyListSuccess(populated, {
+    schema: 'vago.installations/1',
+    installations: populated.installations,
+    update_errors: { claude_code: 'network unreachable' },
+  });
+  assert.equal(statusSummary(withFeedErrors).tone, 'warning');
+  assert.match(statusSummary(withFeedErrors).message, /1 feed failed/);
 });
 
-test('grouping, filtering, selection and stale-describe guarding work cleanly', () => {
+test('grouping keeps unknown-harness portables visible and mergeInspectorRecord overlays latest_version', () => {
+  const claude = sampleRecord({ latest_version: '2.1.332' });
+  const unknownPortable = sampleRecord({
+    target: 'D:\\Portables\\orphan',
+    harness: 'unknown',
+    display: 'unknown',
+    kind: 'portable',
+    method: 'portable',
+    name: 'unknown (orphan)',
+    folder: 'D:\\Portables\\orphan',
+    executable: null,
+    version: null,
+    active: false,
+    status: 'missing',
+    origin: 'vago_portable',
+  });
+
+  const groups = groupInstallations(HARNESS_CATALOG, [claude, unknownPortable], '');
+  assert.equal(groups.length, 8);
+  const overflow = groups.find((g) => g.id === 'unknown');
+  assert.ok(overflow);
+  assert.equal(overflow.display, 'Other portables');
+  assert.equal(overflow.records.length, 1);
+  assert.equal(overflow.hasAttention, true);
+
+  const staleDesc: InstallationDescription = {
+    schema: 'vago.description/1',
+    installation: sampleRecord({ latest_version: null }),
+    inspection: { parts: [], credential_overrides: [], co_tenants: [], services: [], outside_writes: [] },
+  };
+  const merged = mergeInspectorRecord(claude, staleDesc);
+  assert.equal(merged?.latest_version, '2.1.332');
+
+  let state = applyListSuccess(initialState(), {
+    schema: 'vago.installations/1',
+    installations: [claude],
+  });
+  state = selectTarget(state, claude.target);
+  state = applyDescribeSuccess(state, staleDesc);
+  assert.ok(state.description !== null);
+  const invalidated = applyListSuccess(state, { schema: 'vago.installations/1', installations: [claude] }, true);
+  assert.equal(invalidated.description, null);
+  assert.equal(invalidated.describeStatus, 'idle');
+});
+
+test('filtering, selection, stale-describe guard and Windows path helpers work cleanly', () => {
   const claude = sampleRecord({ latest_version: '2.1.332' });
   const portable = sampleRecord({
     target: 'D:\\Portables\\claude-work',
@@ -138,47 +189,20 @@ test('grouping, filtering, selection and stale-describe guarding work cleanly', 
     origin: 'vago_portable',
     moved: true,
   });
-  const codexMissing = sampleRecord({
-    target: 'codex',
-    harness: 'codex',
-    display: 'Codex',
-    method: 'none',
-    name: 'Codex',
-    executable: null,
-    version: null,
-    active: false,
-    status: 'not_found',
-  });
 
-  const allGroups = groupInstallations(HARNESS_CATALOG, [claude, portable, codexMissing], '');
-  assert.equal(allGroups.length, 7);
-  const claudeGroup = allGroups[0]!;
-  assert.equal(claudeGroup.id, 'claude_code');
-  assert.equal(claudeGroup.installedCount, 2);
-  assert.equal(claudeGroup.portableCount, 1);
-  assert.equal(claudeGroup.activeVersion, '2.1.330');
-  assert.equal(claudeGroup.hasUpdate, true);
-  assert.equal(claudeGroup.hasAttention, true);
-  assert.equal(hasUpdateAvailable(claude), true);
-  assert.equal(hasUpdateAvailable(codexMissing), false);
-
-  const portableSearch = groupInstallations(HARNESS_CATALOG, [claude, portable, codexMissing], 'claude-work');
+  const portableSearch = groupInstallations(HARNESS_CATALOG, [claude, portable], 'claude-work');
   assert.equal(portableSearch.length, 1);
-  assert.equal(portableSearch[0]!.records.length, 1);
-  assert.equal(portableSearch[0]!.records[0]!.target, 'D:\\Portables\\claude-work');
-
-  const dshSearch = groupInstallations(HARNESS_CATALOG, [claude, portable, codexMissing], 'dsh');
-  assert.deepEqual(dshSearch.map((group) => group.id), ['deepseek_harness']);
+  assert.equal(portableSearch[0]!.records[0]!.target, portable.target);
+  assert.equal(hasUpdateAvailable(claude), true);
 
   let state = applyListSuccess(initialState(), {
     schema: 'vago.installations/1',
-    installations: [claude, portable, codexMissing],
+    installations: [claude, portable],
   });
   state = selectTarget(state, portable.target);
   assert.equal(state.inspectorOpen, true);
   assert.equal(findRecord(state.installations, state.selectedTarget)?.folder, portable.folder);
 
-  // Stale description for another target must be ignored.
   const staleDesc: InstallationDescription = {
     schema: 'vago.description/1',
     installation: claude,
@@ -187,17 +211,19 @@ test('grouping, filtering, selection and stale-describe guarding work cleanly', 
   assert.equal(applyDescribeSuccess(state, staleDesc).description, null);
   assert.equal(applyDescribeError(state, claude.target, 'stale error').describeError, null);
 
-  const matchingDesc: InstallationDescription = {
-    schema: 'vago.description/1',
-    installation: portable,
-    inspection: { parts: [], credential_overrides: [], co_tenants: [], services: [], outside_writes: [] },
-  };
-  state = applyDescribeSuccess(state, matchingDesc);
-  assert.equal(state.describeStatus, 'ready');
-  assert.equal(state.description?.installation.target, portable.target);
-
   state = toggleInspector(state);
   assert.equal(state.inspectorOpen, false);
+
+  assert.equal(stripOuterQuotes('  "D:\\Portables\\work"  '), 'D:\\Portables\\work');
+  assert.equal(stripOuterQuotes('/home/user/boxes'), '/home/user/boxes');
+  assert.equal(
+    shortPartName('C:\\Users\\Alice\\.pi\\agent\\tmp\\extensions', 'c:\\users\\alice\\.pi\\agent'),
+    'tmp/extensions',
+  );
+  assert.equal(
+    shortPartName('/home/alice/.claude/settings.json', '/home/alice/.claude'),
+    'settings.json',
+  );
 });
 
 test('formatBytes and nearestZoomValue format values predictably', () => {

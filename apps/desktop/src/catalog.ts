@@ -12,7 +12,7 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = [
   },
   {
     id: 'codex',
-    display: 'Codex',
+    display: 'Codex CLI',
     command: 'codex',
     methods: ['standalone script', 'npm', 'Homebrew'],
     portablePlan: 'Phase 5 (only if self-update gate passes)',
@@ -36,7 +36,7 @@ export const HARNESS_CATALOG: readonly HarnessCatalogEntry[] = [
   },
   {
     id: 'hermes',
-    display: 'Hermes',
+    display: 'Hermes Agent',
     command: 'hermes',
     methods: ['vendor script'],
     portablePlan: 'Later (Windows recipe pending)',

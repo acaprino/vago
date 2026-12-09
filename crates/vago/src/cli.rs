@@ -1,5 +1,5 @@
 use crate::http;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
@@ -9,7 +9,7 @@ use vago_core::catalog;
 use vago_core::finder::{
     self, FinderContext, InstallationDescription, InstallationList, ScanReport,
 };
-use vago_core::versions::{self, VERSIONS_SCHEMA, VersionsReport};
+use vago_core::versions::{self, FeedKind, VERSIONS_SCHEMA, VersionsReport};
 
 const USAGE: &str = "\
 vago: find, install and keep coding-agent harnesses
@@ -153,25 +153,34 @@ fn cmd_list<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
 fn cmd_describe<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
     let mut target: Option<String> = None;
     let mut json = false;
+    let mut end_of_options = false;
 
     for raw in args {
         let arg = raw.to_str().ok_or(CliError::InvalidUtf8)?;
-        match arg {
-            "--json" => json = true,
-            other if other.starts_with('-') => {
-                return Err(CliError::InvalidUsage(format!(
-                    "unknown option for describe: {other}"
-                )));
-            }
-            positional => {
-                if target.is_some() {
-                    return Err(CliError::InvalidUsage(
-                        "describe accepts exactly one target".to_string(),
-                    ));
+        if !end_of_options {
+            match arg {
+                "--" => {
+                    end_of_options = true;
+                    continue;
                 }
-                target = Some(positional.to_string());
+                "--json" => {
+                    json = true;
+                    continue;
+                }
+                other if other.starts_with('-') => {
+                    return Err(CliError::InvalidUsage(format!(
+                        "unknown option for describe: {other}"
+                    )));
+                }
+                _ => {}
             }
         }
+        if target.is_some() {
+            return Err(CliError::InvalidUsage(
+                "describe accepts exactly one target".to_string(),
+            ));
+        }
+        target = Some(arg.to_string());
     }
 
     let target = target.ok_or_else(|| {
@@ -194,9 +203,14 @@ fn cmd_describe<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError
 fn cmd_scan<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut json = false;
+    let mut end_of_options = false;
 
     for raw in args {
-        if let Some(arg) = raw.to_str() {
+        if !end_of_options && let Some(arg) = raw.to_str() {
+            if arg == "--" {
+                end_of_options = true;
+                continue;
+            }
             if arg == "--json" {
                 json = true;
                 continue;
@@ -278,7 +292,7 @@ fn cmd_versions<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError
     let (latest, list, error) = if offline {
         (None, Vec::new(), None)
     } else {
-        match http::fetch_text(&source.url)
+        match http::fetch_text(&source.url, accept_header_for(source.kind))
             .and_then(|body| versions::parse_feed(source.kind, &body, 20))
         {
             Ok((latest, list)) => (latest, list, None),
@@ -286,6 +300,7 @@ fn cmd_versions<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError
         }
     };
 
+    let fetch_error = error.clone();
     let report = VersionsReport {
         schema: VERSIONS_SCHEMA.to_string(),
         harness: entry.id.clone(),
@@ -301,24 +316,71 @@ fn cmd_versions<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError
         let serialized = report
             .to_json_pretty()
             .map_err(|err| CliError::Failed(format!("JSON serialization failed: {err}")))?;
-        write_stdout(out, format_args!("{serialized}\n"))
+        write_stdout(out, format_args!("{serialized}\n"))?;
     } else {
-        write_stdout(out, format_args!("{}", format_versions_text(&report)))
+        write_stdout(out, format_args!("{}", format_versions_text(&report)))?;
+    }
+
+    if !offline && let Some(err) = fetch_error {
+        return Err(CliError::Failed(err));
+    }
+    Ok(())
+}
+
+fn accept_header_for(kind: FeedKind) -> &'static str {
+    match kind {
+        FeedKind::NpmRegistry => "application/vnd.npm.install-v1+json, application/json",
+        FeedKind::GithubTags | FeedKind::AntigravityManifest => "application/json",
     }
 }
 
 fn attach_latest_versions(platform: &str, list: &mut InstallationList) {
-    let mut cache: HashMap<String, Option<String>> = HashMap::new();
-    for record in &mut list.installations {
-        let latest = cache
-            .entry(record.harness.clone())
-            .or_insert_with(|| {
-                let source = versions::source_for(&record.harness, platform)?;
-                let body = http::fetch_text(&source.url).ok()?;
-                versions::parse_feed(source.kind, &body, 1).ok()?.0
+    let unique_harnesses: Vec<String> = list
+        .installations
+        .iter()
+        .map(|rec| rec.harness.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let results: Vec<(String, Result<Option<String>, String>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = unique_harnesses
+            .iter()
+            .map(|harness| {
+                let harness = harness.clone();
+                scope.spawn(move || {
+                    let Some(source) = versions::source_for(&harness, platform) else {
+                        return (harness, Ok(None));
+                    };
+                    let outcome = http::fetch_text(&source.url, accept_header_for(source.kind))
+                        .and_then(|body| versions::parse_feed(source.kind, &body, 1))
+                        .map(|(latest, _)| latest);
+                    (harness, outcome)
+                })
             })
-            .clone();
-        record.latest_version = latest;
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    });
+
+    let mut latest_by_harness: HashMap<String, Option<String>> = HashMap::new();
+    for (harness, outcome) in results {
+        match outcome {
+            Ok(latest) => {
+                latest_by_harness.insert(harness, latest);
+            }
+            Err(err) => {
+                list.update_errors.insert(harness, err);
+            }
+        }
+    }
+
+    for record in &mut list.installations {
+        if let Some(latest) = latest_by_harness.get(&record.harness) {
+            record.latest_version = latest.clone();
+        }
     }
 }
 
@@ -354,6 +416,18 @@ fn format_list_text(list: &InstallationList) -> String {
         if let Some(interrupted) = &rec.interrupted_operation {
             let _ = fmt::Write::write_fmt(&mut out, format_args!("  ! {interrupted}\n"));
         }
+        if let Some(marker_err) = &rec.marker_error {
+            let _ = fmt::Write::write_fmt(&mut out, format_args!("  ! marker: {marker_err}\n"));
+        }
+    }
+    for warning in &list.warnings {
+        let _ = fmt::Write::write_fmt(&mut out, format_args!("Warning: {warning}\n"));
+    }
+    for (harness, err) in &list.update_errors {
+        let _ = fmt::Write::write_fmt(
+            &mut out,
+            format_args!("Update check failed ({harness}): {err}\n"),
+        );
     }
     out
 }
@@ -521,6 +595,9 @@ fn format_scan_text(report: &ScanReport) -> String {
                 item.folder
             ),
         );
+    }
+    for warning in &report.warnings {
+        let _ = fmt::Write::write_fmt(&mut out, format_args!("Warning: {warning}\n"));
     }
     out
 }

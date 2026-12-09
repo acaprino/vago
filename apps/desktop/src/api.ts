@@ -1,5 +1,5 @@
-// Typed bridge to src-tauri commands. In browser dev mode (`npm run dev`), returns a local preview
-// fixture so screens can be inspected without the desktop executable.
+// Typed bridge to src-tauri commands with runtime IPC shape validation. In browser dev mode
+// (`npm run dev`), returns a local preview fixture so screens can be inspected without the desktop executable.
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { HARNESS_CATALOG } from './catalog.ts';
 import type {
@@ -12,6 +12,50 @@ import type {
 } from './types.ts';
 
 export const inTauri = typeof (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ !== 'undefined';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function assertStartupInfo(raw: unknown): StartupInfo {
+  if (
+    !isRecord(raw)
+    || typeof raw.cli_path !== 'string'
+    || !isRecord(raw.identity)
+    || typeof raw.identity.name !== 'string'
+    || typeof raw.identity.version !== 'string'
+  ) {
+    throw { kind: 'failed', message: 'Invalid startup payload returned by desktop host.' } satisfies CmdError;
+  }
+  return raw as unknown as StartupInfo;
+}
+
+function assertInstallationList(raw: unknown): InstallationList {
+  if (!isRecord(raw) || typeof raw.schema !== 'string' || !Array.isArray(raw.installations)) {
+    throw { kind: 'failed', message: 'Invalid installation list payload returned by vago list.' } satisfies CmdError;
+  }
+  return raw as unknown as InstallationList;
+}
+
+function assertInstallationDescription(raw: unknown): InstallationDescription {
+  if (
+    !isRecord(raw)
+    || typeof raw.schema !== 'string'
+    || !isRecord(raw.installation)
+    || !isRecord(raw.inspection)
+    || !Array.isArray(raw.inspection.parts)
+  ) {
+    throw { kind: 'failed', message: 'Invalid description payload returned by vago describe.' } satisfies CmdError;
+  }
+  return raw as unknown as InstallationDescription;
+}
+
+function assertScanReport(raw: unknown): ScanReport {
+  if (!isRecord(raw) || typeof raw.schema !== 'string' || !Array.isArray(raw.found) || typeof raw.added !== 'number') {
+    throw { kind: 'failed', message: 'Invalid scan payload returned by vago scan.' } satisfies CmdError;
+  }
+  return raw as unknown as ScanReport;
+}
 
 function previewInstallations(checkUpdates: boolean): InstallationList {
   const installations: InstallationRecord[] = HARNESS_CATALOG.map((entry, index) => {
@@ -86,7 +130,10 @@ function previewAnswer(command: string, args?: Record<string, unknown>): unknown
   if (command === 'describe_installation') {
     const target = String(args?.target ?? 'claude_code');
     const list = previewInstallations(false).installations;
-    const record = list.find((item) => item.target === target) ?? list[0]!;
+    const record = list.find((item) => item.target === target) ?? list[0];
+    if (!record) {
+      throw { kind: 'not_found', message: `Installation not found: ${target}` } satisfies CmdError;
+    }
     return {
       schema: 'vago.description/1',
       installation: record,
@@ -117,12 +164,12 @@ function previewAnswer(command: string, args?: Record<string, unknown>): unknown
   throw { kind: 'failed', message: `Unknown desktop command: ${command}` } satisfies CmdError;
 }
 
-async function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  if (inTauri) return tauriInvoke<T>(command, args);
+async function invokeRaw(command: string, args?: Record<string, unknown>): Promise<unknown> {
+  if (inTauri) return tauriInvoke<unknown>(command, args);
   if (!import.meta.env.DEV) {
     throw { kind: 'failed', message: 'Vago runs inside its desktop window.' } satisfies CmdError;
   }
-  return previewAnswer(command, args) as T;
+  return previewAnswer(command, args);
 }
 
 export function errorText(error: unknown): string {
@@ -133,13 +180,16 @@ export function errorText(error: unknown): string {
 }
 
 export const api = {
-  startup: () => invoke<StartupInfo>('startup'),
-  listInstallations: (opts: { harness?: string; checkUpdates?: boolean } = {}) =>
-    invoke<InstallationList>('list_installations', {
-      harness: opts.harness ?? null,
-      checkUpdates: opts.checkUpdates ?? false,
-    }),
-  describeInstallation: (target: string) =>
-    invoke<InstallationDescription>('describe_installation', { target }),
-  scanFolder: (folder: string) => invoke<ScanReport>('scan_folder', { folder }),
+  startup: async () => assertStartupInfo(await invokeRaw('startup')),
+  listInstallations: async (opts: { harness?: string; checkUpdates?: boolean } = {}) =>
+    assertInstallationList(
+      await invokeRaw('list_installations', {
+        harness: opts.harness ?? null,
+        checkUpdates: opts.checkUpdates ?? false,
+      }),
+    ),
+  describeInstallation: async (target: string) =>
+    assertInstallationDescription(await invokeRaw('describe_installation', { target })),
+  scanFolder: async (folder: string) =>
+    assertScanReport(await invokeRaw('scan_folder', { folder })),
 };

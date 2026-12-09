@@ -83,11 +83,14 @@ export interface InstallationRecord {
   readonly moved: boolean;
   readonly old_location?: string | null;
   readonly interrupted_operation?: string | null;
+  readonly marker_error?: string | null;
 }
 
 export interface InstallationList {
   readonly schema: string;
   readonly installations: readonly InstallationRecord[];
+  readonly warnings?: readonly string[];
+  readonly update_errors?: Readonly<Record<string, string>>;
 }
 
 export interface HomePart {
@@ -148,6 +151,7 @@ export interface ScanReport {
   readonly found: readonly ScannedPortable[];
   readonly added: number;
   readonly registry_path: string | null;
+  readonly warnings?: readonly string[];
 }
 
 export interface JournalEntry {

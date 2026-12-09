@@ -34,12 +34,16 @@ interface HarnessesScreenProps {
   readonly installations: readonly InstallationRecord[];
   readonly listStatus: LoadStatus;
   readonly listError: string | null;
+  readonly listWarnings: readonly string[];
+  readonly updateErrors: Readonly<Record<string, string>>;
   readonly checkingUpdates: boolean;
   readonly selectedTarget: string | null;
   readonly onSelect: (target: string) => void;
   readonly onRetry: () => Promise<void>;
   readonly startup: StartupInfo | null;
 }
+
+const SKELETON_SLOTS = ['slot-a', 'slot-b', 'slot-c'] as const;
 
 function statusBadge(record: InstallationRecord): { label: string; tone?: BadgeTone } {
   switch (record.status) {
@@ -98,7 +102,9 @@ function rowFacts(record: InstallationRecord): readonly ItemFact[] {
     facts.push({ text: 'Unmanaged' });
   }
 
-  if (record.moved) {
+  if (record.marker_error) {
+    facts.push({ text: 'Broken marker', tone: 'strong' });
+  } else if (record.moved) {
     facts.push({ text: 'Moved folder', tone: 'strong' });
   } else if (record.interrupted_operation) {
     facts.push({ text: 'Interrupted lock', tone: 'strong' });
@@ -182,6 +188,8 @@ export function HarnessesScreen({
   installations,
   listStatus,
   listError,
+  listWarnings,
+  updateErrors,
   checkingUpdates,
   selectedTarget,
   onSelect,
@@ -192,12 +200,16 @@ export function HarnessesScreen({
   const installedRecords = installations.filter(isInstalled);
   const foundHarnesses = new Set(installedRecords.map((item) => item.harness)).size;
   const portableCount = installations.filter((item) => item.kind === 'portable').length;
+  const warningItems: string[] = [
+    ...listWarnings,
+    ...Object.entries(updateErrors).map(([harness, err]) => `Update feed (${harness}): ${err}`),
+  ];
 
   let subtitle: string;
   if (listStatus === 'loading' && installations.length === 0) {
     subtitle = 'Discovering installations…';
   } else if (query.trim()) {
-    subtitle = `${groups.length} of ${HARNESS_CATALOG.length} harnesses matching "${query.trim()}"`;
+    subtitle = `${groups.length} harness group${groups.length === 1 ? '' : 's'} matching "${query.trim()}"`;
   } else {
     const portablePart = portableCount > 0 ? ` · ${portableCount} portable` : '';
     const cliPart = startup ? ` · CLI ${startup.identity.version}` : '';
@@ -256,10 +268,10 @@ export function HarnessesScreen({
         </Column>
       ) : listStatus === 'loading' && installations.length === 0 ? (
         <Column gap="lg" pad="lg">
-          <Loading label="Discovering harness installations" immediate>
+          <Loading label="Discovering harness installations">
             <Grid min="lg" gap="lg">
-              {[0, 1, 2].map((index) => (
-                <Card key={index} pad="lg" gap="md">
+              {SKELETON_SLOTS.map((slot) => (
+                <Card key={slot} pad="lg" gap="md">
                   <Skeleton width="45%" height={16} />
                   <Skeleton line width="75%" />
                   <Skeleton line width="90%" />
@@ -279,6 +291,14 @@ export function HarnessesScreen({
         />
       ) : (
         <Column gap="lg" pad="lg">
+          {warningItems.length > 0 ? (
+            <Note
+              tone="warning"
+              announce={false}
+              title="Discovery warnings"
+              items={warningItems}
+            />
+          ) : null}
           <Grid min="lg" gap="lg">
             {groups.map((group) => (
               <HarnessCard

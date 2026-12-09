@@ -2,7 +2,6 @@
 import { HARNESS_CATALOG } from './catalog.ts';
 import type {
   HarnessCatalogEntry,
-  HarnessId,
   InstallationDescription,
   InstallationList,
   InstallationRecord,
@@ -21,6 +20,8 @@ export interface AppState {
   readonly cliError: string | null;
   readonly listStatus: LoadStatus;
   readonly listError: string | null;
+  readonly listWarnings: readonly string[];
+  readonly updateErrors: Readonly<Record<string, string>>;
   readonly checkingUpdates: boolean;
   readonly installations: readonly InstallationRecord[];
   readonly selectedTarget: string | null;
@@ -33,7 +34,7 @@ export interface AppState {
 }
 
 export interface HarnessGroup {
-  readonly id: HarnessId;
+  readonly id: string;
   readonly display: string;
   readonly command: string;
   readonly homeSummary: string;
@@ -55,6 +56,8 @@ export function initialState(): AppState {
     cliError: null,
     listStatus: 'idle',
     listError: null,
+    listWarnings: [],
+    updateErrors: {},
     checkingUpdates: false,
     installations: [],
     selectedTarget: null,
@@ -97,7 +100,11 @@ export function markListLoading(state: AppState, checkingUpdates = false): AppSt
   };
 }
 
-export function applyListSuccess(state: AppState, list: InstallationList): AppState {
+export function applyListSuccess(
+  state: AppState,
+  list: InstallationList,
+  invalidateDescription = false,
+): AppState {
   const installations = list.installations;
   const stillExists = state.selectedTarget !== null
     && installations.some((item) => item.target === state.selectedTarget);
@@ -105,17 +112,19 @@ export function applyListSuccess(state: AppState, list: InstallationList): AppSt
     ?? installations[0]?.target
     ?? null;
   const nextTarget = stillExists ? state.selectedTarget : fallback;
-  const targetChanged = nextTarget !== state.selectedTarget;
+  const resetDesc = invalidateDescription || nextTarget !== state.selectedTarget;
   return {
     ...state,
     listStatus: 'ready',
     listError: null,
+    listWarnings: list.warnings ?? [],
+    updateErrors: list.update_errors ?? {},
     checkingUpdates: false,
     installations,
     selectedTarget: nextTarget,
-    description: targetChanged ? null : state.description,
-    describeStatus: targetChanged ? 'idle' : state.describeStatus,
-    describeError: targetChanged ? null : state.describeError,
+    description: resetDesc ? null : state.description,
+    describeStatus: resetDesc ? 'idle' : state.describeStatus,
+    describeError: resetDesc ? null : state.describeError,
   };
 }
 
@@ -184,6 +193,21 @@ export function toggleInspector(state: AppState, open?: boolean): AppState {
   };
 }
 
+export function mergeInspectorRecord(
+  record: InstallationRecord | null,
+  description: InstallationDescription | null,
+): InstallationRecord | null {
+  if (!description) return record;
+  if (!record || record.target !== description.installation.target) {
+    return description.installation;
+  }
+  return {
+    ...description.installation,
+    latest_version: record.latest_version ?? description.installation.latest_version,
+    marker_error: record.marker_error ?? description.installation.marker_error,
+  };
+}
+
 export function isInstalled(record: InstallationRecord): boolean {
   return record.status !== 'not_found' && record.status !== 'missing';
 }
@@ -202,6 +226,7 @@ export function needsAttention(record: InstallationRecord): boolean {
     || record.status === 'missing'
     || record.moved
     || Boolean(record.interrupted_operation)
+    || Boolean(record.marker_error)
     || record.home.conflicts.length > 0
   );
 }
@@ -229,8 +254,38 @@ function recordMatches(record: InstallationRecord, needle: string): boolean {
     record.folder ?? '',
     record.executable?.path ?? '',
     record.home.path ?? '',
+    record.marker_error ?? '',
   ];
   return fields.some((field) => field.toLowerCase().includes(needle));
+}
+
+function buildGroup(
+  id: string,
+  display: string,
+  command: string,
+  homeSummary: string,
+  portablePlan: string,
+  records: readonly InstallationRecord[],
+): HarnessGroup {
+  const installed = records.filter(isInstalled);
+  const active = records.find((item) => item.active && item.version)
+    ?? installed.find((item) => item.version)
+    ?? null;
+  const withLatest = records.find((item) => Boolean(item.latest_version)) ?? null;
+  return {
+    id,
+    display,
+    command,
+    homeSummary,
+    portablePlan,
+    records,
+    installedCount: installed.length,
+    portableCount: records.filter((item) => item.kind === 'portable').length,
+    activeVersion: active?.version ?? null,
+    latestVersion: withLatest?.latest_version ?? null,
+    hasUpdate: records.some(hasUpdateAvailable),
+    hasAttention: records.some(needsAttention),
+  };
 }
 
 export function groupInstallations(
@@ -249,10 +304,14 @@ export function groupInstallations(
     }
   }
 
+  const catalogIds = new Set<string>();
   const groups: HarnessGroup[] = [];
   for (const entry of catalog) {
+    catalogIds.add(entry.id);
     const allRecords = byHarness.get(entry.id) ?? [];
+    const display = allRecords[0]?.display ?? entry.display;
     const entryMatch = !needle
+      || display.toLowerCase().includes(needle)
       || entry.display.toLowerCase().includes(needle)
       || entry.id.toLowerCase().includes(needle)
       || entry.command.toLowerCase().includes(needle);
@@ -261,31 +320,52 @@ export function groupInstallations(
       : allRecords.filter((record) => recordMatches(record, needle));
     if (needle && !entryMatch && records.length === 0) continue;
 
-    const installed = records.filter(isInstalled);
-    const active = records.find((item) => item.active && item.version)
-      ?? installed.find((item) => item.version)
-      ?? null;
-    const withLatest = records.find((item) => Boolean(item.latest_version)) ?? null;
-    const hasUpdate = records.some(hasUpdateAvailable);
-    const hasAttention = records.some(needsAttention);
-    const portableCount = records.filter((item) => item.kind === 'portable').length;
-
-    groups.push({
-      id: entry.id,
-      display: entry.display,
-      command: entry.command,
-      homeSummary: entry.homeSummary,
-      portablePlan: entry.portablePlan,
-      records,
-      installedCount: installed.length,
-      portableCount,
-      activeVersion: active?.version ?? null,
-      latestVersion: withLatest?.latest_version ?? null,
-      hasUpdate,
-      hasAttention,
-    });
+    groups.push(
+      buildGroup(entry.id, display, entry.command, entry.homeSummary, entry.portablePlan, records),
+    );
   }
+
+  // Never drop unknown/future harness records (e.g. a missing portable without cached harness id).
+  for (const [harnessId, allRecords] of byHarness.entries()) {
+    if (catalogIds.has(harnessId)) continue;
+    const display = harnessId === 'unknown' ? 'Other portables' : (allRecords[0]?.display ?? harnessId);
+    const entryMatch = !needle
+      || display.toLowerCase().includes(needle)
+      || harnessId.toLowerCase().includes(needle);
+    const records = entryMatch
+      ? allRecords
+      : allRecords.filter((record) => recordMatches(record, needle));
+    if (records.length === 0) continue;
+    groups.push(buildGroup(harnessId, display, '', 'Registered portable copies', '', records));
+  }
+
   return groups;
+}
+
+export function stripOuterQuotes(input: string): string {
+  const trimmed = input.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function shortPartName(partPath: string, homePath: string | null): string {
+  if (homePath) {
+    const normHome = homePath.replace(/[\\/]+$/, '');
+    const windowsStyle = /^[A-Za-z]:/.test(normHome) || normHome.includes('\\');
+    const comparePart = windowsStyle ? partPath.replace(/\\/g, '/').toLowerCase() : partPath;
+    const compareHome = windowsStyle ? normHome.replace(/\\/g, '/').toLowerCase() : normHome;
+    if (
+      comparePart.startsWith(compareHome)
+      && (comparePart.length === compareHome.length || comparePart[compareHome.length] === '/')
+    ) {
+      const rest = partPath.slice(normHome.length).replace(/^[\\/]+/, '');
+      if (rest) return rest.replace(/\\/g, '/');
+    }
+  }
+  const slash = Math.max(partPath.lastIndexOf('/'), partPath.lastIndexOf('\\'));
+  return slash >= 0 ? partPath.slice(slash + 1) : partPath;
 }
 
 export function formatBytes(bytes: number): string {
@@ -315,7 +395,7 @@ export function nearestZoomValue(zoom: number): string {
 }
 
 export function statusSummary(state: AppState): {
-  readonly tone: 'info' | 'danger' | 'success';
+  readonly tone: 'info' | 'warning' | 'danger' | 'success';
   readonly badge: string;
   readonly message: string;
   readonly meta: string;
@@ -357,6 +437,7 @@ export function statusSummary(state: AppState): {
   const foundHarnesses = new Set(installedRecords.map((item) => item.harness)).size;
   const portableCount = state.installations.filter((item) => item.kind === 'portable').length;
   const updatesCount = state.installations.filter(hasUpdateAvailable).length;
+  const failedFeeds = Object.keys(state.updateErrors).length;
 
   if (state.checkingUpdates) {
     return {
@@ -370,11 +451,15 @@ export function statusSummary(state: AppState): {
   const updateNote = updatesCount > 0
     ? ` · ${updatesCount} update${updatesCount === 1 ? '' : 's'} available`
     : '';
+  const feedErrNote = failedFeeds > 0
+    ? ` · ${failedFeeds} feed${failedFeeds === 1 ? '' : 's'} failed`
+    : '';
   const portableNote = portableCount > 0 ? ` · ${portableCount} portable` : '';
+  const hasWarnings = state.listWarnings.length > 0 || failedFeeds > 0;
   return {
-    tone: 'success',
-    badge: 'Ready',
-    message: `vago ${version} · ${foundHarnesses} of ${HARNESS_CATALOG.length} harnesses found${updateNote}`,
+    tone: hasWarnings ? 'warning' : 'success',
+    badge: hasWarnings ? 'Warnings' : 'Ready',
+    message: `vago ${version} · ${foundHarnesses} of ${HARNESS_CATALOG.length} harnesses found${updateNote}${feedErrNote}`,
     meta: `${installedRecords.length} installed${portableNote}`,
   };
 }

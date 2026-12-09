@@ -187,5 +187,34 @@ fn list_describe_scan_and_versions_work_on_fixture_environment() {
     assert_ne!(code, Some(0));
     assert!(stderr.contains("unknown harness id"), "{stderr}");
 
+    // 6. `--` separator allows targets and folders starting with `-`.
+    let dash_dir = root.join("-dash-scan");
+    let dash_box = dash_dir.join("-box");
+    std::fs::create_dir_all(dash_box.join("home")).unwrap();
+    std::fs::write(dash_box.join(launcher_name), b"launcher").unwrap();
+    std::fs::write(
+        dash_box.join("vago-portable.json"),
+        r#"{
+              "schema": "vago.portable/1",
+              "requires": ["env"],
+              "harness": "claude_code",
+              "name": "-dash-name",
+              "home": "home",
+              "program": { "source": "npm", "current": "2.1.332" }
+            }"#,
+    )
+    .unwrap();
+    let dash_str = dash_dir.to_string_lossy().into_owned();
+    let (code, stdout, stderr) = run_isolated(&["scan", "--json", "--", &dash_str]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("-dash-name"), "{stdout}");
+
+    let (code, stdout, stderr) = run_isolated(&["describe", "--json", "--", "-dash-name"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("\"schema\": \"vago.description/1\""),
+        "{stdout}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

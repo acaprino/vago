@@ -39,29 +39,46 @@ export function Vago() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [scanOpen, setScanOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const listSeqRef = useRef(0);
+  const describeSeqRef = useRef(0);
   const notify = useNotify();
   const window_ = useWindow();
 
-  const loadInstallations = useCallback(async (opts: { checkUpdates?: boolean; announce?: boolean } = {}) => {
+  const loadInstallations = useCallback(async (opts: {
+    checkUpdates?: boolean;
+    announce?: boolean;
+    invalidateDescription?: boolean;
+  } = {}) => {
     const checkUpdates = opts.checkUpdates ?? false;
+    const seq = ++listSeqRef.current;
     setState((current) => markListLoading(current, checkUpdates));
     try {
       const list = await api.listInstallations({ checkUpdates });
-      setState((current) => applyListSuccess(current, list));
+      if (seq !== listSeqRef.current) return;
+      setState((current) => applyListSuccess(current, list, opts.invalidateDescription ?? false));
       if (opts.announce) {
         if (checkUpdates) {
           const updates = list.installations.filter(hasUpdateAvailable).length;
-          notify(
-            updates > 0
-              ? `${updates} update${updates === 1 ? '' : 's'} available`
-              : 'All discovered harnesses are up to date',
-            { id: 'vago.updates' },
-          );
+          const failedFeeds = Object.keys(list.update_errors ?? {}).length;
+          if (failedFeeds > 0) {
+            const summary = updates > 0
+              ? `${updates} update${updates === 1 ? '' : 's'} available, but ${failedFeeds} feed${failedFeeds === 1 ? '' : 's'} failed`
+              : `Could not check updates for ${failedFeeds} harness${failedFeeds === 1 ? '' : 'es'}`;
+            notify(summary, { id: 'vago.updates', kind: 'error' });
+          } else {
+            notify(
+              updates > 0
+                ? `${updates} update${updates === 1 ? '' : 's'} available`
+                : 'All discovered harnesses are up to date',
+              { id: 'vago.updates' },
+            );
+          }
         } else {
           notify(`Refreshed ${list.installations.length} installation entries`, { id: 'vago.list' });
         }
       }
     } catch (error) {
+      if (seq !== listSeqRef.current) return;
       const message = errorText(error);
       setState((current) => applyListError(current, message));
       if (opts.announce) {
@@ -71,22 +88,34 @@ export function Vago() {
   }, [notify]);
 
   const loadDescription = useCallback(async (target: string) => {
+    const seq = ++describeSeqRef.current;
     setState((current) => markDescribeLoading(current));
     try {
       const description = await api.describeInstallation(target);
+      if (seq !== describeSeqRef.current) return;
       setState((current) => applyDescribeSuccess(current, description));
     } catch (error) {
+      if (seq !== describeSeqRef.current) return;
       setState((current) => applyDescribeError(current, target, errorText(error)));
     }
   }, []);
 
   const refreshAll = useCallback(async (announce = false) => {
+    // Invalidate any earlier in-flight list/describe calls before checking CLI identity.
+    const seq = ++listSeqRef.current;
+    describeSeqRef.current += 1;
     setState((current) => markChecking(current));
     try {
       const startup = await api.startup();
+      if (seq !== listSeqRef.current) return;
       setState((current) => applyStartupSuccess(current, startup));
-      await loadInstallations({ checkUpdates: false, announce });
+      await loadInstallations({
+        checkUpdates: false,
+        announce,
+        invalidateDescription: true,
+      });
     } catch (error) {
+      if (seq !== listSeqRef.current) return;
       const message = errorText(error);
       setState((current) => applyStartupError(current, message));
       if (announce) {
@@ -133,12 +162,7 @@ export function Vago() {
     keys: 'R',
     icon: <Icon name="refresh" />,
     when: !dialogOpen,
-    run: async () => {
-      await refreshAll(true);
-      if (state.inspectorOpen && state.selectedTarget) {
-        await loadDescription(state.selectedTarget);
-      }
-    },
+    run: () => refreshAll(true),
   });
 
   useCommand({
@@ -188,7 +212,7 @@ export function Vago() {
         `Registered ${report.added} of ${report.found.length} scanned portable cop${report.found.length === 1 ? 'y' : 'ies'}`,
         { id: 'vago.scan' },
       );
-      void loadInstallations({ checkUpdates: false, announce: false });
+      void loadInstallations({ checkUpdates: false, announce: false, invalidateDescription: true });
     }
   }, [loadInstallations, notify]);
 
@@ -218,6 +242,8 @@ export function Vago() {
         installations={state.installations}
         listStatus={state.listStatus}
         listError={state.listError}
+        listWarnings={state.listWarnings}
+        updateErrors={state.updateErrors}
         checkingUpdates={state.checkingUpdates}
         selectedTarget={state.selectedTarget}
         onSelect={(target) => setState((current) => selectTarget(current, target))}

@@ -12,8 +12,13 @@ import {
   Text,
   TextList,
 } from '@acaprino/sigrid/primitives';
-import { formatBytes, type LoadStatus } from '../state.ts';
-import type { InstallationDescription, InstallationRecord } from '../types.ts';
+import {
+  formatBytes,
+  mergeInspectorRecord,
+  shortPartName,
+  type LoadStatus,
+} from '../state.ts';
+import type { HomeInspection, InstallationDescription, InstallationRecord } from '../types.ts';
 
 interface HarnessInspectorProps {
   readonly record: InstallationRecord | null;
@@ -27,16 +32,95 @@ interface HarnessInspectorProps {
 
 const OPERATION_WAIT_REASON = 'Available once modifying operations land in phases 4 and 5';
 
-function shortPartName(partPath: string, homePath: string | null): string {
-  if (homePath) {
-    const normalizedHome = homePath.replace(/[\\/]+$/, '');
-    if (partPath.startsWith(normalizedHome)) {
-      const rest = partPath.slice(normalizedHome.length).replace(/^[\\/]+/, '');
-      if (rest) return rest;
-    }
+function HomeDetailsSection({
+  active,
+  description,
+  inspection,
+  describeStatus,
+}: {
+  active: InstallationRecord;
+  description: InstallationDescription | null;
+  inspection: HomeInspection | null;
+  describeStatus: LoadStatus;
+}) {
+  const existingParts = inspection?.parts.filter((part) => part.exists) ?? [];
+  const homeItems: (DescriptionItem | null)[] = [
+    { name: 'Path', value: active.home.path ?? '—', code: Boolean(active.home.path) },
+    { name: 'Source', value: active.home.source, code: true },
+    { name: 'Size', value: active.home.exists ? formatBytes(active.home.size_bytes) : 'Not created yet' },
+    {
+      name: 'Login',
+      value: active.home.login_note
+        ? `${active.home.login_present ? 'Present' : 'Not detected'} (${active.home.login_note})`
+        : active.home.login_present
+          ? 'Present'
+          : 'Not detected',
+    },
+    active.config?.path
+      ? { name: 'Config', value: `${active.config.path} (${active.config.source})`, code: true }
+      : null,
+    description?.sharing_home_with && description.sharing_home_with.length > 0
+      ? { name: 'Shared with', value: description.sharing_home_with.join(', ') }
+      : null,
+    inspection?.hermes_profiles && inspection.hermes_profiles.length > 0
+      ? {
+          name: 'Profiles',
+          value: inspection.hermes_active_profile
+            ? `${inspection.hermes_profiles.join(', ')} (active: ${inspection.hermes_active_profile})`
+            : inspection.hermes_profiles.join(', '),
+        }
+      : null,
+  ];
+
+  return (
+    <Section title="Home" level={3} icon={<Icon name="folder" />}>
+      <DescriptionList aria-label={`${active.name} home`} items={homeItems} />
+      {describeStatus === 'loading' && !inspection ? (
+        <Loading label="Inspecting home entries">
+          <Column gap="xs">
+            <Skeleton line />
+            <Skeleton line width="80%" />
+            <Skeleton line width="65%" />
+          </Column>
+        </Loading>
+      ) : existingParts.length > 0 ? (
+        <DescriptionList
+          aria-label={`${active.name} home entries`}
+          values="end"
+          items={existingParts.map((part) => ({
+            name: shortPartName(part.path, active.home.path),
+            value: formatBytes(part.size_bytes),
+            note: part.disposable && part.verified ? 'disposable' : part.kind,
+          }))}
+        />
+      ) : null}
+    </Section>
+  );
+}
+
+function CoTenantsSection({ inspection }: { inspection: HomeInspection }) {
+  if (inspection.co_tenants.length === 0 && inspection.services.length === 0) {
+    return null;
   }
-  const slash = Math.max(partPath.lastIndexOf('/'), partPath.lastIndexOf('\\'));
-  return slash >= 0 ? partPath.slice(slash + 1) : partPath;
+  return (
+    <Section title="Co-tenants and services" level={3} icon={<Icon name="layers" />}>
+      <DescriptionList
+        aria-label="Co-tenants and background services"
+        items={[
+          ...inspection.co_tenants.map((tenant) => ({
+            name: tenant.name,
+            value: `${tenant.present ? 'Present' : 'Not detected'} — ${tenant.impact}`,
+          })),
+          ...inspection.services.map((svc) => ({
+            name: svc.name,
+            value: svc.running
+              ? `Running${svc.pid ? ` (PID ${svc.pid})` : ''}${svc.stop_command ? ` · stop: ${svc.stop_command}` : ''}`
+              : `Stopped${svc.stop_command ? ` · stop: ${svc.stop_command}` : ''}`,
+          })),
+        ]}
+      />
+    </Section>
+  );
 }
 
 export function HarnessInspector({
@@ -48,9 +132,8 @@ export function HarnessInspector({
   onOpenChange,
   onRefreshDescription,
 }: HarnessInspectorProps) {
-  const active = description?.installation ?? record;
+  const active = mergeInspectorRecord(record, description);
   const inspection = description?.inspection ?? null;
-  const existingParts = inspection?.parts.filter((part) => part.exists) ?? [];
   const conflictLines: string[] = [];
   if (active) {
     for (const conflict of active.home.conflicts) {
@@ -75,9 +158,7 @@ export function HarnessInspector({
         { name: 'Kind', value: active.origin === 'mukade_sandbox' ? 'portable (Mukade sandbox)' : active.kind },
         { name: 'Method', value: active.method, code: true },
         { name: 'Version', value: active.version ?? '—', code: Boolean(active.version) },
-        active.latest_version
-          ? { name: 'Latest', value: active.latest_version, code: true }
-          : null,
+        active.latest_version ? { name: 'Latest', value: active.latest_version, code: true } : null,
         {
           name: 'Executable',
           value: active.executable?.path ?? 'Not found',
@@ -86,36 +167,6 @@ export function HarnessInspector({
         active.folder ? { name: 'Folder', value: active.folder, code: true } : null,
         description?.versions_kept && description.versions_kept.length > 0
           ? { name: 'Versions kept', value: description.versions_kept.join(', '), code: true }
-          : null,
-      ]
-    : [];
-
-  const homeItems: (DescriptionItem | null)[] = active
-    ? [
-        { name: 'Path', value: active.home.path ?? '—', code: Boolean(active.home.path) },
-        { name: 'Source', value: active.home.source, code: true },
-        { name: 'Size', value: active.home.exists ? formatBytes(active.home.size_bytes) : 'Not created yet' },
-        {
-          name: 'Login',
-          value: active.home.login_note
-            ? `${active.home.login_present ? 'Present' : 'Not detected'} (${active.home.login_note})`
-            : active.home.login_present
-              ? 'Present'
-              : 'Not detected',
-        },
-        active.config?.path
-          ? { name: 'Config', value: `${active.config.path} (${active.config.source})`, code: true }
-          : null,
-        description?.sharing_home_with && description.sharing_home_with.length > 0
-          ? { name: 'Shared with', value: description.sharing_home_with.join(', ') }
-          : null,
-        inspection?.hermes_profiles && inspection.hermes_profiles.length > 0
-          ? {
-              name: 'Profiles',
-              value: inspection.hermes_active_profile
-                ? `${inspection.hermes_profiles.join(', ')} (active: ${inspection.hermes_active_profile})`
-                : inspection.hermes_profiles.join(', '),
-            }
           : null,
       ]
     : [];
@@ -161,6 +212,12 @@ export function HarnessInspector({
             </Note>
           ) : null}
 
+          {active.marker_error ? (
+            <Note tone="error" announce={false} title="Unreadable or incompatible portable marker">
+              {active.marker_error}
+            </Note>
+          ) : null}
+
           {description?.moved_recovery ? (
             <Note tone="warning" announce={false} title="Portable folder moved">
               {description.moved_recovery}
@@ -194,48 +251,14 @@ export function HarnessInspector({
 
           <DescriptionList aria-label={`${active.name} summary`} items={summaryItems} />
 
-          <Section title="Home" level={3} icon={<Icon name="folder" />}>
-            <DescriptionList aria-label={`${active.name} home`} items={homeItems} />
-            {describeStatus === 'loading' && !inspection ? (
-              <Loading label="Inspecting home entries">
-                <Column gap="xs">
-                  <Skeleton line />
-                  <Skeleton line width="80%" />
-                  <Skeleton line width="65%" />
-                </Column>
-              </Loading>
-            ) : existingParts.length > 0 ? (
-              <DescriptionList
-                aria-label={`${active.name} home entries`}
-                values="end"
-                items={existingParts.map((part) => ({
-                  name: shortPartName(part.path, active.home.path),
-                  value: formatBytes(part.size_bytes),
-                  note: part.disposable && part.verified ? 'disposable' : part.kind,
-                }))}
-              />
-            ) : null}
-          </Section>
+          <HomeDetailsSection
+            active={active}
+            description={description}
+            inspection={inspection}
+            describeStatus={describeStatus}
+          />
 
-          {inspection && (inspection.co_tenants.length > 0 || inspection.services.length > 0) ? (
-            <Section title="Co-tenants and services" level={3} icon={<Icon name="layers" />}>
-              <DescriptionList
-                aria-label="Co-tenants and background services"
-                items={[
-                  ...inspection.co_tenants.map((tenant) => ({
-                    name: tenant.name,
-                    value: `${tenant.present ? 'Present' : 'Not detected'} — ${tenant.impact}`,
-                  })),
-                  ...inspection.services.map((svc) => ({
-                    name: svc.name,
-                    value: svc.running
-                      ? `Running${svc.pid ? ` (PID ${svc.pid})` : ''}${svc.stop_command ? ` · stop: ${svc.stop_command}` : ''}`
-                      : `Stopped${svc.stop_command ? ` · stop: ${svc.stop_command}` : ''}`,
-                  })),
-                ]}
-              />
-            </Section>
-          ) : null}
+          {inspection ? <CoTenantsSection inspection={inspection} /> : null}
 
           {inspection && inspection.outside_writes.length > 0 ? (
             <Section title="Stays outside home" level={3} icon={<Icon name="info" />}>

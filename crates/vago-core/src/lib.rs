@@ -8,7 +8,7 @@ pub mod home;
 pub mod marker;
 pub mod versions;
 
-use std::fmt::Write as _;
+use serde::Serialize;
 
 /// Canonical program name reported by `vago --identity`.
 pub const NAME: &str = "vago";
@@ -17,7 +17,7 @@ pub const NAME: &str = "vago";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Machine-readable identity returned by `vago --identity`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Identity {
     /// Program name (`"vago"`).
     pub name: &'static str,
@@ -31,15 +31,8 @@ impl Identity {
     /// Format the identity as a single-line JSON object.
     #[must_use]
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(96);
-        out.push_str("{\"name\":\"");
-        push_json_escaped(&mut out, self.name);
-        out.push_str("\",\"version\":\"");
-        push_json_escaped(&mut out, self.version);
-        out.push_str("\",\"target\":\"");
-        push_json_escaped(&mut out, self.target);
-        out.push_str("\"}");
-        out
+        serde_json::to_string(self)
+            .unwrap_or_else(|_| r#"{"name":"vago","version":"","target":"other"}"#.to_string())
     }
 }
 
@@ -60,22 +53,6 @@ pub const fn identity() -> Identity {
         name: NAME,
         version: VERSION,
         target: build_target(),
-    }
-}
-
-fn push_json_escaped(out: &mut String, input: &str) {
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
     }
 }
 

@@ -128,6 +128,26 @@ impl EnvSpec {
             Self::Value { value } => value.clone(),
         }
     }
+
+    /// Resolve this typed environment entry while enforcing that any relative path stays strictly
+    /// inside `root` (rejecting absolute paths, drive prefixes, `..` traversal, and escaping symlinks).
+    pub fn try_resolve(
+        &self,
+        root: &Path,
+        folder: &Path,
+        home_dir: &Path,
+        platform: &str,
+    ) -> Result<String, MarkerError> {
+        match self {
+            Self::Path { path } => resolve_contained_rel(root, folder, path, "env.path", platform)
+                .map(|p| p.to_string_lossy().into_owned()),
+            Self::Home { home } => {
+                resolve_contained_rel(root, home_dir, home, "env.home", platform)
+                    .map(|p| p.to_string_lossy().into_owned())
+            }
+            Self::Value { value } => Ok(value.clone()),
+        }
+    }
 }
 
 /// Variable-clearing entry in `vago-portable.json`.
@@ -235,6 +255,17 @@ pub fn parse_marker(json: &str) -> Result<PortableMarker, MarkerError> {
             "portable marker field \"home\" is empty".to_string(),
         ));
     }
+    validate_relative_spec(&marker.home, "home")?;
+    for rel in &marker.login {
+        validate_relative_spec(rel, "login")?;
+    }
+    for (key, spec) in &marker.env {
+        match spec {
+            EnvSpec::Path { path } => validate_relative_spec(path, &format!("env.{key}"))?,
+            EnvSpec::Home { home } => validate_relative_spec(home, &format!("env.{key}"))?,
+            EnvSpec::Value { .. } => {}
+        }
+    }
     Ok(marker)
 }
 
@@ -245,10 +276,19 @@ pub fn read_portable(folder: &Path, platform: &str) -> Result<PortableCopy, Mark
     let marker = parse_marker(&raw)?;
 
     let canonical_folder = canonicalize_clean(folder);
-    let home_dir = join_portable_rel(&canonical_folder, &marker.home);
+    let home_dir = resolve_contained_rel(
+        &canonical_folder,
+        &canonical_folder,
+        &marker.home,
+        "home",
+        platform,
+    )?;
     let mut env = BTreeMap::new();
     for (key, spec) in &marker.env {
-        env.insert(key.clone(), spec.resolve(&canonical_folder, &home_dir));
+        env.insert(
+            key.clone(),
+            spec.try_resolve(&canonical_folder, &canonical_folder, &home_dir, platform)?,
+        );
     }
 
     let command = catalog::entry(&marker.harness)
@@ -262,11 +302,16 @@ pub fn read_portable(folder: &Path, platform: &str) -> Result<PortableCopy, Mark
 
     let config = resolve_portable_config(&marker.harness, &home_dir, &env);
     let versions_kept: Vec<String> = marker.program.versions.keys().cloned().collect();
-    let login_paths = marker
-        .login
-        .iter()
-        .map(|rel| join_portable_rel(&canonical_folder, rel))
-        .collect();
+    let mut login_paths = Vec::with_capacity(marker.login.len());
+    for rel in &marker.login {
+        login_paths.push(resolve_contained_rel(
+            &canonical_folder,
+            &canonical_folder,
+            rel,
+            "login",
+            platform,
+        )?);
+    }
 
     let (moved, old_location) = match marker.last_location.as_deref() {
         Some(recorded) if !recorded.is_empty() => {
@@ -409,13 +454,58 @@ pub fn read_mukade_sandboxes_json(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Result of scanning folders for portable copies, retaining non-fatal marker warnings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScanOutcome {
+    pub found: Vec<PortableCopy>,
+    pub warnings: Vec<String>,
+}
+
+struct ScanState {
+    seen: HashSet<String>,
+    warned: HashSet<String>,
+    found: Vec<PortableCopy>,
+    warnings: Vec<String>,
+}
+
+impl ScanState {
+    fn new() -> Self {
+        Self {
+            seen: HashSet::new(),
+            warned: HashSet::new(),
+            found: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn inspect_dir(&mut self, dir: &Path, platform: &str) -> bool {
+        match inspect_any_portable(dir, platform) {
+            Some(Ok(copy)) => {
+                if self.seen.insert(normalized_key(&copy.folder, platform)) {
+                    self.found.push(copy);
+                }
+                true
+            }
+            Some(Err(err)) => {
+                let clean = canonicalize_clean(dir);
+                if self.warned.insert(normalized_key(&clean, platform)) {
+                    self.warnings
+                        .push(format!("{}: {err}", clean.join(MARKER_FILE).display()));
+                }
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Scan `roots` (bounded depth, without following symlink loops) for Vago portable folders
-/// (`vago-portable.json`) and Mukade sandboxes (`sandboxes.json` or layout).
+/// (`vago-portable.json`) and Mukade sandboxes (`sandboxes.json` or layout), also collecting
+/// warnings for corrupt or unsupported `vago-portable.json` markers.
 #[must_use]
-pub fn scan_folders(roots: &[PathBuf], platform: &str) -> Vec<PortableCopy> {
+pub fn scan_folders_with_warnings(roots: &[PathBuf], platform: &str) -> ScanOutcome {
     const MAX_DEPTH: usize = 6;
-    let mut results = Vec::new();
-    let mut seen = HashSet::new();
+    let mut state = ScanState::new();
 
     for root in roots {
         if !root.is_dir() {
@@ -423,29 +513,25 @@ pub fn scan_folders(roots: &[PathBuf], platform: &str) -> Vec<PortableCopy> {
         }
         // Check `sandboxes.json` inside a Mukade data folder first.
         for listed in read_mukade_sandboxes_json(root) {
-            if let Some(copy) = read_any_portable(&listed, platform)
-                && seen.insert(normalized_key(&copy.folder, platform))
-            {
-                results.push(copy);
-            }
+            state.inspect_dir(&listed, platform);
         }
-        walk_scan(root, 0, MAX_DEPTH, platform, &mut seen, &mut results);
+        walk_scan(root, 0, MAX_DEPTH, platform, &mut state);
     }
-    results
+    ScanOutcome {
+        found: state.found,
+        warnings: state.warnings,
+    }
 }
 
-fn walk_scan(
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    platform: &str,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<PortableCopy>,
-) {
-    if let Some(copy) = read_any_portable(dir, platform) {
-        if seen.insert(normalized_key(&copy.folder, platform)) {
-            out.push(copy);
-        }
+/// Scan `roots` (bounded depth, without following symlink loops) for Vago portable folders
+/// (`vago-portable.json`) and Mukade sandboxes (`sandboxes.json` or layout).
+#[must_use]
+pub fn scan_folders(roots: &[PathBuf], platform: &str) -> Vec<PortableCopy> {
+    scan_folders_with_warnings(roots, platform).found
+}
+
+fn walk_scan(dir: &Path, depth: usize, max_depth: usize, platform: &str, state: &mut ScanState) {
+    if state.inspect_dir(dir, platform) {
         // Never descend inside a portable copy's versions/home/node_modules trees.
         return;
     }
@@ -455,11 +541,7 @@ fn walk_scan(
     // Check nested `sandboxes.json` in subdirectories too.
     if depth > 0 {
         for listed in read_mukade_sandboxes_json(dir) {
-            if let Some(copy) = read_any_portable(&listed, platform)
-                && seen.insert(normalized_key(&copy.folder, platform))
-            {
-                out.push(copy);
-            }
+            state.inspect_dir(&listed, platform);
         }
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -485,18 +567,28 @@ fn walk_scan(
         .collect();
     subdirs.sort();
     for subdir in subdirs {
-        walk_scan(&subdir, depth + 1, max_depth, platform, seen, out);
+        walk_scan(&subdir, depth + 1, max_depth, platform, state);
+    }
+}
+
+/// Inspect `dir` as either a Vago portable copy (`vago-portable.json`, preserving marker errors)
+/// or a Mukade sandbox. Returns `None` if neither is present.
+#[must_use]
+pub fn inspect_any_portable(
+    dir: &Path,
+    platform: &str,
+) -> Option<Result<PortableCopy, MarkerError>> {
+    if dir.join(MARKER_FILE).is_file() {
+        Some(read_portable(dir, platform))
+    } else {
+        read_mukade_sandbox(dir, platform).map(Ok)
     }
 }
 
 /// Try reading `dir` as either a Vago portable copy (`vago-portable.json`) or a Mukade sandbox.
 #[must_use]
 pub fn read_any_portable(dir: &Path, platform: &str) -> Option<PortableCopy> {
-    if dir.join(MARKER_FILE).is_file() {
-        read_portable(dir, platform).ok()
-    } else {
-        read_mukade_sandbox(dir, platform)
-    }
+    inspect_any_portable(dir, platform).and_then(Result::ok)
 }
 
 /// Per-user path of `portables.json`, honouring `VAGO_PORTABLES_FILE` if set.
@@ -664,11 +756,85 @@ pub(crate) fn normalized_key(path: &Path, platform: &str) -> String {
     }
 }
 
+fn validate_relative_spec(rel: &str, field: &str) -> Result<(), MarkerError> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return Ok(());
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(MarkerError::InvalidField(format!(
+            "portable marker field \"{field}\" must be relative to the portable folder: {rel:?}"
+        )));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(MarkerError::InvalidField(format!(
+            "portable marker field \"{field}\" must not contain a drive prefix: {rel:?}"
+        )));
+    }
+    for segment in trimmed.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(MarkerError::InvalidField(format!(
+                "portable marker field \"{field}\" must not traverse parent directories: {rel:?}"
+            )));
+        }
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            std::path::Component::CurDir | std::path::Component::Normal(_) => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::ParentDir => {
+                return Err(MarkerError::InvalidField(format!(
+                    "portable marker field \"{field}\" escapes the portable folder: {rel:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_contained_rel(
+    root: &Path,
+    base: &Path,
+    rel: &str,
+    field: &str,
+    platform: &str,
+) -> Result<PathBuf, MarkerError> {
+    validate_relative_spec(rel, field)?;
+    let joined = join_portable_rel(base, rel.trim());
+    let resolved = canonicalize_clean(&joined);
+    if !is_within_root(&resolved, root, platform) {
+        return Err(MarkerError::InvalidField(format!(
+            "portable marker field \"{field}\" resolves outside the portable folder: {}",
+            resolved.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn is_within_root(path: &Path, root: &Path, platform: &str) -> bool {
+    let p_key = normalized_key(path, platform);
+    let r_key = normalized_key(&canonicalize_clean(root), platform);
+    if p_key == r_key {
+        return true;
+    }
+    let sep = if platform == "windows" { '\\' } else { '/' };
+    p_key.starts_with(&format!("{r_key}{sep}"))
+}
+
 fn join_portable_rel(base: &Path, rel: &str) -> PathBuf {
     if rel == "." || rel.is_empty() {
         base.to_path_buf()
     } else {
-        base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        let mut out = base.to_path_buf();
+        for segment in rel.split(['/', '\\']) {
+            if !segment.is_empty() && segment != "." {
+                out.push(segment);
+            }
+        }
+        out
     }
 }
 
@@ -898,5 +1064,96 @@ mod tests {
         let loaded = load_registry(&reg_path).unwrap();
         assert_eq!(loaded.portables.len(), 1);
         assert_eq!(loaded.portables[0].name.as_deref(), Some("my-claude"));
+    }
+
+    #[test]
+    fn rejects_traversal_and_absolute_paths_in_portable_marker() {
+        for bad_home in [
+            "../victim",
+            "/etc/claude",
+            r"C:\Users\victim\.claude",
+            r"..\escape",
+        ] {
+            let doc = serde_json::json!({
+                "schema": "vago.portable/1",
+                "requires": ["env"],
+                "harness": "claude_code",
+                "name": "bad",
+                "home": bad_home,
+                "program": { "source": "npm", "current": "1.0.0" }
+            })
+            .to_string();
+            assert!(
+                matches!(parse_marker(&doc), Err(MarkerError::InvalidField(_))),
+                "expected InvalidField for home={bad_home}"
+            );
+        }
+
+        let bad_login = r#"{
+            "schema": "vago.portable/1",
+            "requires": ["env"],
+            "harness": "claude_code",
+            "name": "bad",
+            "home": "home",
+            "program": { "source": "npm", "current": "1.0.0" },
+            "login": ["../../.ssh/id_rsa"]
+        }"#;
+        assert!(matches!(
+            parse_marker(bad_login),
+            Err(MarkerError::InvalidField(_))
+        ));
+
+        let bad_env = r#"{
+            "schema": "vago.portable/1",
+            "requires": ["env"],
+            "harness": "claude_code",
+            "name": "bad",
+            "home": "home",
+            "program": { "source": "npm", "current": "1.0.0" },
+            "env": { "CLAUDE_CONFIG_DIR": { "path": "/etc" } }
+        }"#;
+        assert!(matches!(
+            parse_marker(bad_env),
+            Err(MarkerError::InvalidField(_))
+        ));
+    }
+
+    #[test]
+    fn scan_reports_incompatible_and_corrupt_markers_as_warnings() {
+        let root = TempDir::new("scan-warn");
+        let future_box = root.0.join("future-portable");
+        std::fs::create_dir_all(&future_box).unwrap();
+        std::fs::write(
+            future_box.join(MARKER_FILE),
+            r#"{
+                "schema": "vago.portable/1",
+                "requires": ["env", "future_isolation_v9"],
+                "harness": "claude_code",
+                "name": "future",
+                "home": "home",
+                "program": { "source": "npm", "current": "3.0.0" }
+            }"#,
+        )
+        .unwrap();
+
+        let corrupt_box = root.0.join("corrupt-portable");
+        std::fs::create_dir_all(&corrupt_box).unwrap();
+        std::fs::write(corrupt_box.join(MARKER_FILE), "{ not valid json").unwrap();
+
+        let outcome = scan_folders_with_warnings(std::slice::from_ref(&root.0), "linux");
+        assert!(outcome.found.is_empty());
+        assert_eq!(outcome.warnings.len(), 2);
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("future_isolation_v9"))
+        );
+        assert!(
+            outcome
+                .warnings
+                .iter()
+                .any(|w| w.contains("corrupt-portable"))
+        );
     }
 }

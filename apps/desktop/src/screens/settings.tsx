@@ -1,8 +1,9 @@
 // Settings dialog opened from the command palette or actions bar: appearance, glass, zoom and CLI identity.
-import { useGlass, useWindow } from '@acaprino/imago';
+import { useGlass, useNotify, useWindow } from '@acaprino/imago';
 import { useCommandPalette } from '@acaprino/sigrid/assemblies';
 import { DescriptionList, Dialog, SettingRow } from '@acaprino/sigrid/components';
 import { Button, Column, Icon, Section, Select, Spacer, Switch } from '@acaprino/sigrid/primitives';
+import { errorText } from '../api.ts';
 import { ZOOM_OPTIONS, nearestZoomValue } from '../state.ts';
 import type { StartupInfo } from '../types.ts';
 
@@ -15,6 +16,7 @@ interface SettingsDialogProps {
 export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogProps) {
   const [glass, setGlass] = useGlass();
   const window_ = useWindow();
+  const notify = useNotify();
   const palette = useCommandPalette();
 
   return (
@@ -66,7 +68,11 @@ export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogPr
                   size="sm"
                   options={ZOOM_OPTIONS}
                   value={nearestZoomValue(window_.zoom)}
-                  onValueChange={(value) => { void window_.setZoom(Number(value)); }}
+                  onValueChange={(value) => {
+                    void window_.setZoom(Number(value)).catch((err: unknown) => {
+                      notify(errorText(err), { id: 'vago.zoom', kind: 'error' });
+                    });
+                  }}
                 />
               )}
             />

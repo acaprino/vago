@@ -27,7 +27,7 @@ impl EnvSnapshot {
     #[must_use]
     pub fn from_host(platform: &str) -> Self {
         let process: BTreeMap<String, String> = std::env::vars().collect();
-        let (persistent, persistent_error) = read_persistent_env(platform);
+        let (persistent, persistent_error) = read_persistent_env(platform, &process);
         Self {
             process,
             persistent,
@@ -125,6 +125,55 @@ pub struct HomeInspection {
     pub hermes_active_profile: Option<String>,
 }
 
+/// Snapshot of live process IDs captured once per discovery pass so Windows and macOS never
+/// spawn a subprocess per PID file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PidTable {
+    live_pids: Option<HashSet<u32>>,
+}
+
+impl PidTable {
+    /// Capture live PIDs once on platforms where per-PID probing spawns a subprocess
+    /// (Windows `tasklist`, macOS `ps`). On Linux `/proc/<pid>` is already an O(1) stat.
+    #[must_use]
+    pub fn capture(platform: &str) -> Self {
+        #[cfg(windows)]
+        if platform == "windows" {
+            return Self {
+                live_pids: capture_windows_pids(),
+            };
+        }
+        #[cfg(target_os = "macos")]
+        if platform == "macos" {
+            return Self {
+                live_pids: capture_macos_pids(),
+            };
+        }
+        let _ = platform;
+        Self { live_pids: None }
+    }
+
+    /// Construct a deterministic PID table for tests (never spawns OS commands).
+    #[must_use]
+    pub fn from_pids(pids: impl IntoIterator<Item = u32>) -> Self {
+        Self {
+            live_pids: Some(pids.into_iter().collect()),
+        }
+    }
+
+    /// Check whether `pid` is alive using the cached snapshot when available.
+    #[must_use]
+    pub fn is_alive(&self, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        match &self.live_pids {
+            Some(set) => set.contains(&pid),
+            None => is_pid_alive(pid),
+        }
+    }
+}
+
 /// Resolve a system harness's home folder across all sources the harness reads, reporting any
 /// disagreements after path canonicalisation.
 #[must_use]
@@ -133,6 +182,19 @@ pub fn resolve_system_home(
     platform: &str,
     vars: &catalog::Vars,
     env: &EnvSnapshot,
+) -> ResolvedHome {
+    resolve_system_home_options(harness, platform, vars, env, true)
+}
+
+/// Variant of [`resolve_system_home`] allowing callers to skip recursive `dir_size_bytes` walks
+/// during lightweight target matching.
+#[must_use]
+pub fn resolve_system_home_options(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+    measure_size: bool,
 ) -> ResolvedHome {
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut unreadable_sources = Vec::new();
@@ -206,7 +268,7 @@ pub fn resolve_system_home(
             ("unknown".to_string(), None, Vec::new())
         };
 
-    summarize_home(
+    summarize_home_options(
         harness,
         platform,
         winning_path.as_deref(),
@@ -214,6 +276,7 @@ pub fn resolve_system_home(
         conflicts,
         unreadable_sources,
         &[],
+        measure_size,
     )
 }
 
@@ -296,18 +359,47 @@ pub fn summarize_home(
     unreadable_sources: Vec<String>,
     extra_login_paths: &[PathBuf],
 ) -> ResolvedHome {
+    summarize_home_options(
+        harness,
+        platform,
+        home_path,
+        source,
+        conflicts,
+        unreadable_sources,
+        extra_login_paths,
+        true,
+    )
+}
+
+/// Variant of [`summarize_home`] allowing callers to skip recursive `dir_size_bytes` walks.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_home_options(
+    harness: &str,
+    platform: &str,
+    home_path: Option<&Path>,
+    source: String,
+    conflicts: Vec<HomeConflict>,
+    unreadable_sources: Vec<String>,
+    extra_login_paths: &[PathBuf],
+    measure_size: bool,
+) -> ResolvedHome {
     let exists = home_path.is_some_and(Path::exists);
-    let size_bytes = home_path.map_or(0, |path| {
-        let mut total = dir_size_bytes(path);
-        // Claude Code's default home spans ~/.claude/ and ~/.claude.json beside it.
-        if harness == "claude_code"
-            && source == "default"
-            && let Some(parent) = path.parent()
-        {
-            total = total.saturating_add(file_size_bytes(&parent.join(".claude.json")));
-        }
-        total
-    });
+    let size_bytes = if measure_size {
+        home_path.map_or(0, |path| {
+            let mut total = dir_size_bytes(path);
+            // Claude Code's default home spans ~/.claude/ and ~/.claude.json beside it.
+            if harness == "claude_code"
+                && source == "default"
+                && let Some(parent) = path.parent()
+            {
+                total = total.saturating_add(file_size_bytes(&parent.join(".claude.json")));
+            }
+            total
+        })
+    } else {
+        0
+    };
     let (login_present, login_note) = detect_login(harness, platform, home_path, extra_login_paths);
     ResolvedHome {
         path: home_path.map(|p| p.to_string_lossy().into_owned()),
@@ -332,6 +424,28 @@ pub fn inspect_home(
     home_path: Option<&Path>,
     is_default_home: bool,
 ) -> HomeInspection {
+    inspect_home_with_pids(
+        harness,
+        platform,
+        vars,
+        env,
+        home_path,
+        is_default_home,
+        &PidTable::default(),
+    )
+}
+
+/// Inspect a resolved home directory using a pre-captured [`PidTable`].
+#[must_use]
+pub fn inspect_home_with_pids(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+    home_path: Option<&Path>,
+    is_default_home: bool,
+    pids: &PidTable,
+) -> HomeInspection {
     let parts = home_path.map_or_else(Vec::new, |path| {
         collect_home_parts(harness, path, is_default_home)
     });
@@ -342,7 +456,7 @@ pub fn inspect_home(
         (Vec::new(), None)
     };
     let co_tenants = detect_co_tenants(harness, platform, vars, home_path, &hermes_profiles);
-    let services = detect_services(harness, platform, vars, home_path, &hermes_profiles);
+    let services = detect_services(harness, vars, home_path, &hermes_profiles, pids);
     let outside_writes = outside_writes_for(harness, platform);
 
     HomeInspection {
@@ -354,6 +468,25 @@ pub fn inspect_home(
         hermes_profiles,
         hermes_active_profile,
     }
+}
+
+/// Lightweight check for whether any background service for `harness` in `home_path` is running,
+/// avoiding recursive directory size walks and co-tenant inspection.
+#[must_use]
+pub fn has_running_service(
+    harness: &str,
+    vars: &catalog::Vars,
+    home_path: Option<&Path>,
+    pids: &PidTable,
+) -> bool {
+    let hermes_profiles = if harness == "hermes" {
+        home_path.map_or_else(Vec::new, |h| list_hermes_profiles(h).0)
+    } else {
+        Vec::new()
+    };
+    detect_services(harness, vars, home_path, &hermes_profiles, pids)
+        .iter()
+        .any(|svc| svc.running)
 }
 
 /// Environment variables to pass when running `<exe> --version` for a system copy so it writes
@@ -670,7 +803,7 @@ fn detect_co_tenants(
             let vscode_present = vars
                 .home
                 .as_deref()
-                .is_some_and(has_vscode_claude_extension);
+                .is_some_and(|h| has_vscode_claude_extension(h, platform));
             out.push(CoTenant {
                 name: "VS Code Claude Code extension".to_string(),
                 present: vscode_present,
@@ -765,15 +898,15 @@ fn detect_co_tenants(
 
 fn detect_services(
     harness: &str,
-    platform: &str,
     vars: &catalog::Vars,
     home_path: Option<&Path>,
     hermes_profiles: &[String],
+    pids: &PidTable,
 ) -> Vec<ServiceStatus> {
     let mut out = Vec::new();
     match harness {
         "claude_code" => {
-            let pid = home_path.and_then(find_claude_session_pid);
+            let pid = home_path.and_then(|h| find_claude_session_pid(h, pids));
             out.push(ServiceStatus {
                 name: "claude --bg sessions / claude remote-control".to_string(),
                 running: pid.is_some(),
@@ -785,7 +918,7 @@ fn detect_services(
             let pid = home_path.and_then(|h| {
                 read_live_pid(
                     &h.join("app-server-daemon").join("app-server-updater.pid"),
-                    platform,
+                    pids,
                 )
             });
             out.push(ServiceStatus {
@@ -804,7 +937,7 @@ fn detect_services(
             });
             let pid = state_file
                 .as_deref()
-                .and_then(|path| read_json_pid(path, platform));
+                .and_then(|path| read_json_pid(path, pids));
             out.push(ServiceStatus {
                 name: "opencode serve --service".to_string(),
                 running: pid.is_some(),
@@ -813,7 +946,7 @@ fn detect_services(
             });
         }
         "hermes" => {
-            let root_pid = home_path.and_then(|h| read_live_pid(&h.join("gateway.pid"), platform));
+            let root_pid = home_path.and_then(|h| read_live_pid(&h.join("gateway.pid"), pids));
             out.push(ServiceStatus {
                 name: "hermes gateway (root)".to_string(),
                 running: root_pid.is_some(),
@@ -822,10 +955,7 @@ fn detect_services(
             });
             for profile in hermes_profiles {
                 let p_pid = home_path.and_then(|h| {
-                    read_live_pid(
-                        &h.join("profiles").join(profile).join("gateway.pid"),
-                        platform,
-                    )
+                    read_live_pid(&h.join("profiles").join(profile).join("gateway.pid"), pids)
                 });
                 out.push(ServiceStatus {
                     name: format!("hermes gateway (profile {profile})"),
@@ -894,8 +1024,8 @@ fn outside_writes_for(harness: &str, platform: &str) -> Vec<String> {
     }
 }
 
-pub(crate) fn has_vscode_claude_extension(home: &Path) -> bool {
-    !find_vscode_claude_binaries(home, catalog::platform()).is_empty()
+pub(crate) fn has_vscode_claude_extension(home: &Path, platform: &str) -> bool {
+    !find_vscode_claude_binaries(home, platform).is_empty()
 }
 
 /// Find private Claude Code binaries bundled inside VS Code / VS Code Insiders extensions.
@@ -943,7 +1073,7 @@ pub fn find_vscode_claude_binaries(home: &Path, platform: &str) -> Vec<PathBuf> 
     found
 }
 
-fn find_claude_session_pid(home: &Path) -> Option<u32> {
+fn find_claude_session_pid(home: &Path, pids: &PidTable) -> Option<u32> {
     let sessions_dir = home.join("sessions");
     let entries = std::fs::read_dir(&sessions_dir).ok()?;
     for entry in entries.filter_map(Result::ok) {
@@ -953,7 +1083,7 @@ fn find_claude_session_pid(home: &Path) -> Option<u32> {
         }
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
             && let Ok(pid) = stem.parse::<u32>()
-            && is_pid_alive(pid)
+            && pids.is_alive(pid)
         {
             return Some(pid);
         }
@@ -961,18 +1091,18 @@ fn find_claude_session_pid(home: &Path) -> Option<u32> {
     None
 }
 
-fn read_live_pid(path: &Path, _platform: &str) -> Option<u32> {
+fn read_live_pid(path: &Path, pids: &PidTable) -> Option<u32> {
     let text = std::fs::read_to_string(path).ok()?;
     let pid: u32 = text.trim().parse().ok()?;
-    is_pid_alive(pid).then_some(pid)
+    pids.is_alive(pid).then_some(pid)
 }
 
-fn read_json_pid(path: &Path, _platform: &str) -> Option<u32> {
+fn read_json_pid(path: &Path, pids: &PidTable) -> Option<u32> {
     let text = std::fs::read_to_string(path).ok()?;
     let val: serde_json::Value = serde_json::from_str(&text).ok()?;
     let pid = val.get("pid").and_then(serde_json::Value::as_u64)?;
     let pid = u32::try_from(pid).ok()?;
-    is_pid_alive(pid).then_some(pid)
+    pids.is_alive(pid).then_some(pid)
 }
 
 /// Check whether `pid` currently exists on the host OS without opening handles into it.
@@ -1000,19 +1130,74 @@ pub fn is_pid_alive(pid: u32) -> bool {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let filter = format!("PID eq {pid}");
-        Command::new("tasklist")
-            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", &filter, "/NH", "/FO", "CSV"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW);
+        run_with_timeout_output(cmd, Duration::from_secs(3))
             .ok()
-            .is_some_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
-            })
+            .is_some_and(|out| out.success && parse_tasklist_csv_pids(&out.stdout).contains(&pid))
     }
+}
+
+#[cfg(windows)]
+fn capture_windows_pids() -> Option<HashSet<u32>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW);
+    run_with_timeout_output(cmd, Duration::from_secs(3))
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| parse_tasklist_csv_pids(&out.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_pids() -> Option<HashSet<u32>> {
+    let mut cmd = Command::new("ps");
+    cmd.args(["-e", "-o", "pid="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    run_with_timeout_output(cmd, Duration::from_secs(3))
+        .ok()
+        .filter(|out| out.success)
+        .map(|out| parse_ps_pids(&out.stdout))
+}
+
+/// Parse PIDs from Windows `tasklist /NH /FO CSV` output (`"image.exe","1234",...`).
+#[must_use]
+pub fn parse_tasklist_csv_pids(output: &str) -> HashSet<u32> {
+    let mut pids = HashSet::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let mut fields = trimmed.split("\",\"");
+        let _image = fields.next();
+        if let Some(pid_field) = fields.next()
+            && let Ok(pid) = pid_field.trim_matches('"').parse::<u32>()
+        {
+            pids.insert(pid);
+        }
+    }
+    pids
+}
+
+/// Parse PIDs from Unix `ps -e -o pid=` output.
+#[must_use]
+pub fn parse_ps_pids(output: &str) -> HashSet<u32> {
+    output
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .collect()
 }
 
 fn read_claude_settings_env(path: &Path, key: &str) -> Result<Option<String>, String> {
@@ -1047,32 +1232,43 @@ fn lookup_var<'a>(
     None
 }
 
-fn read_persistent_env(platform: &str) -> (BTreeMap<String, String>, Option<String>) {
+fn read_persistent_env(
+    platform: &str,
+    process: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<String>) {
     if platform == "windows" {
-        read_windows_hkcu_env()
+        read_windows_hkcu_env(process)
     } else {
         read_unix_login_shell_env()
     }
 }
 
 #[cfg(windows)]
-fn read_windows_hkcu_env() -> (BTreeMap<String, String>, Option<String>) {
+fn read_windows_hkcu_env(
+    process: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<String>) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut cmd = Command::new("reg.exe");
     cmd.args(["query", r"HKCU\Environment"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
-    match run_with_timeout(cmd, Duration::from_secs(3)) {
-        Ok(stdout) => (parse_reg_query_env(&stdout), None),
+    match run_with_timeout_output(cmd, Duration::from_secs(3)) {
+        Ok(out) if out.success => (parse_reg_query_env_with(&out.stdout, process), None),
+        Ok(out) => (
+            BTreeMap::new(),
+            classify_reg_query_error(&out.stderr, out.exit_code),
+        ),
         Err(err) => (BTreeMap::new(), Some(err)),
     }
 }
 
 #[cfg(not(windows))]
-fn read_windows_hkcu_env() -> (BTreeMap<String, String>, Option<String>) {
+fn read_windows_hkcu_env(
+    _process: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Option<String>) {
     (BTreeMap::new(), None)
 }
 
@@ -1088,9 +1284,22 @@ fn read_unix_login_shell_env() -> (BTreeMap<String, String>, Option<String>) {
     cmd.args(["-lic", "env"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    match run_with_timeout(cmd, Duration::from_secs(3)) {
-        Ok(stdout) => (parse_unix_env_lines(&stdout), None),
+        .stderr(Stdio::piped());
+    match run_with_timeout_output(cmd, Duration::from_secs(3)) {
+        Ok(out) if out.success => (parse_unix_env_lines(&out.stdout), None),
+        Ok(out) => {
+            let detail = out.stderr.trim();
+            let msg = if detail.is_empty() {
+                format!(
+                    "exited with {}",
+                    out.exit_code
+                        .map_or_else(|| "signal".to_string(), |c| c.to_string())
+                )
+            } else {
+                detail.to_string()
+            };
+            (BTreeMap::new(), Some(msg))
+        }
         Err(err) => (BTreeMap::new(), Some(err)),
     }
 }
@@ -1100,21 +1309,85 @@ fn read_unix_login_shell_env() -> (BTreeMap<String, String>, Option<String>) {
     (BTreeMap::new(), None)
 }
 
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+/// Distinguish an absent/empty `HKCU\Environment` registry key (`None`) from real read errors.
+#[must_use]
+pub fn classify_reg_query_error(stderr: &str, exit_code: Option<i32>) -> Option<String> {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("unable to find") || lower.contains("not find") {
+        return None;
+    }
+    let trimmed = stderr.trim();
+    if trimmed.is_empty() {
+        Some(format!(
+            "exited with {}",
+            exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+struct CommandOutput {
+    success: bool,
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+}
+
+fn spawn_capped_reader(
+    mut pipe: impl std::io::Read + Send + 'static,
+    max_bytes: usize,
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    std::thread::JoinHandle<()>,
+) {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&buf);
+    let handle = std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let mut guard = sink.lock().unwrap_or_else(|p| p.into_inner());
+                    let rem = max_bytes.saturating_sub(guard.len());
+                    if rem > 0 {
+                        guard.extend_from_slice(&chunk[..n.min(rem)]);
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    (buf, handle)
+}
+
+fn take_bounded(
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    handle: std::thread::JoinHandle<()>,
+    drain_limit: Instant,
+) -> Vec<u8> {
+    while !handle.is_finished() && Instant::now() < drain_limit {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    buf.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+fn run_with_timeout_output(mut cmd: Command, timeout: Duration) -> Result<CommandOutput, String> {
+    const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
     let mut child = cmd
         .spawn()
-        .map_err(|err| format!("failed to spawn environment reader: {err}"))?;
-    let Some(mut stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("missing stdout pipe".to_string());
-    };
-    let reader = std::thread::spawn(move || {
-        use std::io::Read as _;
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
+        .map_err(|err| format!("failed to spawn helper command: {err}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .map(|p| spawn_capped_reader(p, MAX_CAPTURE_BYTES));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|p| spawn_capped_reader(p, 64 * 1024));
+
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -1122,33 +1395,38 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, Strin
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return Err(format!("timed out after {} s", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return Err(err.to_string());
             }
         }
     };
-    let bytes = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!(
-            "exited with {}",
-            status
-                .code()
-                .map_or_else(|| "signal".to_string(), |c| c.to_string())
-        ));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let drain_limit = Instant::now() + Duration::from_secs(1);
+    let out_bytes = stdout
+        .map(|(b, h)| take_bounded(b, h, drain_limit))
+        .unwrap_or_default();
+    let err_bytes = stderr
+        .map(|(b, h)| take_bounded(b, h, drain_limit))
+        .unwrap_or_default();
+    Ok(CommandOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&out_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&err_bytes).into_owned(),
+    })
 }
 
-/// Parse `reg.exe query HKCU\Environment` output lines into a map.
+/// Parse `reg.exe query HKCU\Environment` output lines into a map, expanding `%VAR%` inside
+/// `REG_EXPAND_SZ` values using `env_vars`.
 #[must_use]
-pub fn parse_reg_query_env(output: &str) -> BTreeMap<String, String> {
+pub fn parse_reg_query_env_with(
+    output: &str,
+    env_vars: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in output.lines() {
         let trimmed = line.trim();
@@ -1163,14 +1441,53 @@ pub fn parse_reg_query_env(output: &str) -> BTreeMap<String, String> {
         let Some((reg_type, value)) = rest.split_once("    ") else {
             continue;
         };
-        if matches!(reg_type.trim(), "REG_SZ" | "REG_EXPAND_SZ") {
+        let reg_type = reg_type.trim();
+        if matches!(reg_type, "REG_SZ" | "REG_EXPAND_SZ") {
             let value = value.trim();
             if !value.is_empty() {
-                map.insert(name.trim().to_string(), value.to_string());
+                let final_val = if reg_type == "REG_EXPAND_SZ" {
+                    expand_windows_percent_vars(value, env_vars)
+                } else {
+                    value.to_string()
+                };
+                map.insert(name.trim().to_string(), final_val);
             }
         }
     }
     map
+}
+
+/// Parse `reg.exe query HKCU\Environment` output lines into a map.
+#[must_use]
+pub fn parse_reg_query_env(output: &str) -> BTreeMap<String, String> {
+    let process: BTreeMap<String, String> = std::env::vars().collect();
+    parse_reg_query_env_with(output, &process)
+}
+
+fn expand_windows_percent_vars(value: &str, env_vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some((before, after_start)) = rest.split_once('%') {
+        out.push_str(before);
+        if let Some((var_name, after_end)) = after_start.split_once('%') {
+            if !var_name.is_empty()
+                && let Some(expanded) = lookup_var(env_vars, var_name, "windows")
+            {
+                out.push_str(expanded);
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = after_end;
+        } else {
+            out.push('%');
+            out.push_str(after_start);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Parse `env` output (`KEY=VALUE` lines) into a map.
@@ -1307,5 +1624,57 @@ mod tests {
         assert!(debug_part.disposable);
         assert!(debug_part.verified);
         assert_eq!(debug_part.size_bytes, 10);
+    }
+
+    #[test]
+    fn expands_windows_reg_expand_sz_and_classifies_empty_registry_key() {
+        let reg = "HKEY_CURRENT_USER\\Environment\r\n    CODEX_HOME    REG_EXPAND_SZ    %USERPROFILE%\\.codex\r\n    RAW_VAL    REG_SZ    %USERPROFILE%\\literal\r\n";
+        let mut proc_env = BTreeMap::new();
+        proc_env.insert("USERPROFILE".to_string(), r"C:\Users\Alice".to_string());
+        let parsed = parse_reg_query_env_with(reg, &proc_env);
+        assert_eq!(
+            parsed.get("CODEX_HOME").map(String::as_str),
+            Some(r"C:\Users\Alice\.codex")
+        );
+        assert_eq!(
+            parsed.get("RAW_VAL").map(String::as_str),
+            Some(r"%USERPROFILE%\literal")
+        );
+
+        assert_eq!(
+            classify_reg_query_error(
+                "ERROR: The system was unable to find the specified registry key or value.",
+                Some(1)
+            ),
+            None
+        );
+        assert!(classify_reg_query_error("ERROR: Access is denied.", Some(1)).is_some());
+    }
+
+    #[test]
+    fn parses_tasklist_csv_and_uses_platform_for_vscode_extension() {
+        let csv = "\"claude.exe\",\"4242\",\"Console\",\"1\",\"45,120 K\"\r\n\"node.exe\",\"100\",\"Console\",\"1\",\"10 K\"\r\n";
+        let pids = parse_tasklist_csv_pids(csv);
+        assert!(pids.contains(&4242));
+        assert!(pids.contains(&100));
+        assert!(!pids.contains(&999));
+
+        let table = PidTable::from_pids([4242]);
+        assert!(table.is_alive(4242));
+        assert!(!table.is_alive(100));
+        assert!(!table.is_alive(0));
+
+        let dir = TempDir::new("vscode-plat");
+        let win_bin = dir
+            .0
+            .join(".vscode")
+            .join("extensions")
+            .join("anthropic.claude-code-2.1.0")
+            .join("bin")
+            .join("claude.exe");
+        std::fs::create_dir_all(win_bin.parent().unwrap()).unwrap();
+        std::fs::write(&win_bin, b"win").unwrap();
+        assert!(has_vscode_claude_extension(&dir.0, "windows"));
+        assert!(!has_vscode_claude_extension(&dir.0, "linux"));
     }
 }

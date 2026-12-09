@@ -1,8 +1,9 @@
 // Scan folder dialog: runs `vago scan <folder> --json` to discover portable copies and Mukade sandboxes.
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Dialog, FormField, Note } from '@acaprino/sigrid/components';
 import { Button, Column, Icon, Input, Spacer, Text } from '@acaprino/sigrid/primitives';
 import { api, errorText } from '../api.ts';
+import { stripOuterQuotes } from '../state.ts';
 import type { ScanReport } from '../types.ts';
 
 interface ScanDialogProps {
@@ -16,9 +17,23 @@ export function ScanDialog({ open, onOpenChange, onScanned }: ScanDialogProps) {
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [report, setReport] = useState<ScanReport | null>(null);
+  const seqRef = useRef(0);
+  const openRef = useRef(open);
+
+  useEffect(() => {
+    openRef.current = open;
+    if (!open) {
+      seqRef.current += 1;
+      setScanning(false);
+      setError(null);
+      setReport(null);
+    }
+  }, [open]);
 
   const handleOpenChange = (next: boolean) => {
     if (!next) {
+      seqRef.current += 1;
+      setScanning(false);
       setError(null);
       setReport(null);
     }
@@ -26,28 +41,34 @@ export function ScanDialog({ open, onOpenChange, onScanned }: ScanDialogProps) {
   };
 
   const runScan = async () => {
-    const trimmed = folder.trim();
-    if (!trimmed) {
+    const cleaned = stripOuterQuotes(folder);
+    if (!cleaned) {
       setError('Enter an existing folder path to scan.');
       return;
     }
+    const seq = ++seqRef.current;
     setScanning(true);
     setError(null);
     setReport(null);
     try {
-      const result = await api.scanFolder(trimmed);
+      const result = await api.scanFolder(cleaned);
+      if (!openRef.current || seq !== seqRef.current) return;
       setReport(result);
       onScanned(result);
     } catch (err) {
+      if (!openRef.current || seq !== seqRef.current) return;
       setError(errorText(err));
     } finally {
-      setScanning(false);
+      if (openRef.current && seq === seqRef.current) {
+        setScanning(false);
+      }
     }
   };
 
   const foundItems = report?.found.map(
     (item) => `${item.name} (${item.harness}, ${item.origin}) — ${item.folder}`,
   );
+  const warningItems = report?.warnings ?? [];
 
   return (
     <Dialog
@@ -76,7 +97,7 @@ export function ScanDialog({ open, onOpenChange, onScanned }: ScanDialogProps) {
       <Column gap="md">
         <FormField
           label="Folder path"
-          help="Vago scans subdirectories (up to 6 levels deep) without modifying any discovered folder."
+          help="Vago scans subdirectories (up to 6 levels deep) without modifying any discovered folder. Surrounding quotes from Windows Copy as path are stripped automatically."
           error={error ?? undefined}
           required
         >
@@ -110,9 +131,16 @@ export function ScanDialog({ open, onOpenChange, onScanned }: ScanDialogProps) {
             <Text as="p">
               {report.found.length > 0
                 ? 'Registered entries now appear under their harness cards.'
-                : 'No vago-portable.json markers or Mukade sandboxes were found in that folder.'}
+                : 'No readable vago-portable.json markers or Mukade sandboxes were found in that folder.'}
             </Text>
           </Note>
+        ) : null}
+        {warningItems.length > 0 ? (
+          <Note
+            tone="warning"
+            title="Skipped unreadable or incompatible markers"
+            items={warningItems}
+          />
         ) : null}
       </Column>
     </Dialog>

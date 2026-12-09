@@ -8,10 +8,10 @@
 
 use crate::catalog;
 use crate::exe;
-use crate::home::{self, EnvSnapshot, HomeInspection, ResolvedConfig, ResolvedHome};
+use crate::home::{self, EnvSnapshot, HomeInspection, PidTable, ResolvedConfig, ResolvedHome};
 use crate::marker::{self, PortableCopy, canonicalize_clean, normalized_key};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,6 +32,7 @@ pub struct FinderContext {
     pub vars: catalog::Vars,
     pub path_env: Option<OsString>,
     pub env: EnvSnapshot,
+    pub pids: PidTable,
     pub portables_path: Option<PathBuf>,
     pub vago_data_dir: Option<PathBuf>,
     pub probe_versions: bool,
@@ -45,6 +46,7 @@ impl FinderContext {
         let platform = catalog::platform().to_string();
         let vars = catalog::Vars::from_env();
         let env = EnvSnapshot::from_host(&platform);
+        let pids = PidTable::capture(&platform);
         let portables_path = marker::default_portables_path(&platform, &vars);
         let vago_data_dir = portables_path
             .as_deref()
@@ -55,6 +57,7 @@ impl FinderContext {
             vars,
             path_env: std::env::var_os("PATH"),
             env,
+            pids,
             portables_path,
             vago_data_dir,
             probe_versions: true,
@@ -68,6 +71,10 @@ impl FinderContext {
 pub struct InstallationList {
     pub schema: String,
     pub installations: Vec<InstallationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub update_errors: BTreeMap<String, String>,
 }
 
 impl InstallationList {
@@ -116,6 +123,8 @@ pub struct InstallationRecord {
     pub old_location: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupted_operation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker_error: Option<String>,
 }
 
 /// Full read-only report returned by `vago describe <target> --json`.
@@ -148,6 +157,8 @@ pub struct ScanReport {
     pub found: Vec<ScannedPortable>,
     pub added: usize,
     pub registry_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl ScanReport {
@@ -169,24 +180,50 @@ pub struct ScannedPortable {
     pub moved: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DiscoveryOptions {
+    probe_versions: bool,
+    measure_sizes: bool,
+    check_running: bool,
+}
+
 /// Discover all harness installations (or those of a single `harness_filter`) using `ctx`.
 #[must_use]
 pub fn find_installations(ctx: &FinderContext, harness_filter: Option<&str>) -> InstallationList {
+    find_installations_with(
+        ctx,
+        harness_filter,
+        DiscoveryOptions {
+            probe_versions: ctx.probe_versions,
+            measure_sizes: true,
+            check_running: true,
+        },
+    )
+}
+
+fn find_installations_with(
+    ctx: &FinderContext,
+    harness_filter: Option<&str>,
+    opts: DiscoveryOptions,
+) -> InstallationList {
     let mut installations = Vec::new();
+    let mut warnings = Vec::new();
     let harnesses: Vec<&catalog::Entry> = match harness_filter {
         Some(id) => catalog::entry(id).into_iter().collect(),
         None => catalog::catalog().harnesses.iter().collect(),
     };
 
     for entry in &harnesses {
-        find_system_copies(ctx, entry, &mut installations);
+        find_system_copies(ctx, entry, opts, &mut installations);
     }
 
-    find_portable_copies(ctx, harness_filter, &mut installations);
+    find_portable_copies(ctx, harness_filter, opts, &mut installations, &mut warnings);
 
     InstallationList {
         schema: INSTALLATIONS_SCHEMA.to_string(),
         installations,
+        warnings,
+        update_errors: BTreeMap::new(),
     }
 }
 
@@ -195,28 +232,71 @@ pub fn describe_target(
     ctx: &FinderContext,
     target: &str,
 ) -> Result<InstallationDescription, String> {
-    let list = find_installations(ctx, None);
-    let record = match_target(&list.installations, target, &ctx.platform)
-        .cloned()
-        .ok_or_else(|| format!("installation not found: {target}"))?;
+    // Lightweight pass across all harnesses for target matching & sharing_home_with without
+    // spawning `--version` or walking disk sizes on unrelated harnesses.
+    let list = find_installations_with(
+        ctx,
+        None,
+        DiscoveryOptions {
+            probe_versions: false,
+            measure_sizes: false,
+            check_running: false,
+        },
+    );
+    let mut record = match_target(&list.installations, target, &ctx.platform)?.clone();
+
+    let mut versions_kept = Vec::new();
+    if record.kind == "system" {
+        record.home =
+            home::resolve_system_home(&record.harness, &ctx.platform, &ctx.vars, &ctx.env);
+        let home_path = record.home.path.as_deref().map(Path::new);
+        let running = home::has_running_service(&record.harness, &ctx.vars, home_path, &ctx.pids);
+        if let Some(exe_ref) = &record.executable {
+            let (version, broken) = probe_copy_version(
+                ctx,
+                &record.harness,
+                Path::new(&exe_ref.path),
+                home_path,
+                &record.method,
+            );
+            record.version = version;
+            let was_shadowed = record.status == "shadowed";
+            record.status = if broken {
+                "broken".to_string()
+            } else if running && !record.bundled {
+                "running".to_string()
+            } else if was_shadowed {
+                "shadowed".to_string()
+            } else {
+                "ok".to_string()
+            };
+        }
+    } else if let Some(folder) = &record.folder
+        && let Some(Ok(copy)) = marker::inspect_any_portable(Path::new(folder), &ctx.platform)
+    {
+        versions_kept = copy.versions_kept.clone();
+        record = record_from_portable(
+            ctx,
+            copy,
+            DiscoveryOptions {
+                probe_versions: ctx.probe_versions,
+                measure_sizes: true,
+                check_running: true,
+            },
+        );
+    }
 
     let home_path = record.home.path.as_deref().map(Path::new);
     let is_default_home = record.kind == "system" && record.home.source == "default";
-    let inspection = home::inspect_home(
+    let inspection = home::inspect_home_with_pids(
         &record.harness,
         &ctx.platform,
         &ctx.vars,
         &ctx.env,
         home_path,
         is_default_home,
+        &ctx.pids,
     );
-
-    let mut versions_kept = Vec::new();
-    if let Some(folder) = &record.folder
-        && let Ok(copy) = marker::read_portable(Path::new(folder), &ctx.platform)
-    {
-        versions_kept = copy.versions_kept;
-    }
 
     let moved_recovery = if record.moved {
         Some(format!(
@@ -259,7 +339,8 @@ pub fn describe_target(
 /// Scan `folders` for portable copies and Mukade sandboxes, persisting newly found entries in
 /// `portables.json` when `ctx.portables_path` is available.
 pub fn scan_and_register(ctx: &FinderContext, folders: &[PathBuf]) -> Result<ScanReport, String> {
-    let copies = marker::scan_folders(folders, &ctx.platform);
+    let outcome = marker::scan_folders_with_warnings(folders, &ctx.platform);
+    let copies = outcome.found;
     let mut added = 0usize;
     let registry_path = ctx
         .portables_path
@@ -298,20 +379,29 @@ pub fn scan_and_register(ctx: &FinderContext, folders: &[PathBuf]) -> Result<Sca
         found,
         added,
         registry_path,
+        warnings: outcome.warnings,
     })
 }
 
 fn find_system_copies(
     ctx: &FinderContext,
     entry: &catalog::Entry,
+    opts: DiscoveryOptions,
     out: &mut Vec<InstallationRecord>,
 ) {
-    let resolved_home = home::resolve_system_home(&entry.id, &ctx.platform, &ctx.vars, &ctx.env);
+    let resolved_home = home::resolve_system_home_options(
+        &entry.id,
+        &ctx.platform,
+        &ctx.vars,
+        &ctx.env,
+        opts.measure_sizes,
+    );
     let resolved_config =
         home::resolve_system_config(&entry.id, &ctx.platform, &ctx.vars, &ctx.env);
     let home_path = resolved_home.path.as_deref().map(Path::new);
     let interrupted = check_system_interrupted_lock(ctx, &entry.id);
-    let running = is_home_running(&entry.id, &ctx.platform, &ctx.vars, &ctx.env, home_path);
+    let running =
+        opts.check_running && home::has_running_service(&entry.id, &ctx.vars, home_path, &ctx.pids);
 
     let extensions = exe::default_extensions_on(&entry.binary.name, &ctx.platform);
     let on_path = ctx
@@ -321,13 +411,24 @@ fn find_system_copies(
         .unwrap_or_default();
 
     let mut seen = HashSet::new();
-    let mut system_copies: Vec<(PathBuf, bool, bool)> = Vec::new(); // (path, on_path, bundled)
+    // (path, on_path, bundled, shadowed_by_windows_apps)
+    let mut system_copies: Vec<(PathBuf, bool, bool, bool)> = Vec::new();
+    let mut windows_apps_preceded = false;
 
     for candidate in on_path {
+        // On Windows, an old Claude Desktop `Claude.exe` in WindowsApps is not Claude Code; it
+        // shadows real Claude Code copies that follow it on PATH.
+        if ctx.platform == "windows"
+            && entry.id == "claude_code"
+            && path_contains_segment_icase(&candidate, "WindowsApps")
+        {
+            windows_apps_preceded = true;
+            continue;
+        }
         let canon = canonicalize_clean(&candidate);
         let key = normalized_key(&canon, &ctx.platform);
         if seen.insert(key) {
-            system_copies.push((candidate, true, false));
+            system_copies.push((candidate, true, false, windows_apps_preceded));
         }
     }
 
@@ -338,7 +439,7 @@ fn find_system_copies(
         let canon = canonicalize_clean(&candidate);
         let key = normalized_key(&canon, &ctx.platform);
         if seen.insert(key) {
-            system_copies.push((candidate, false, false));
+            system_copies.push((candidate, false, false, windows_apps_preceded));
         }
     }
 
@@ -350,12 +451,12 @@ fn find_system_copies(
             let canon = canonicalize_clean(&candidate);
             let key = normalized_key(&canon, &ctx.platform);
             if seen.insert(key) {
-                system_copies.push((candidate, false, true));
+                system_copies.push((candidate, false, true, false));
             }
         }
     }
 
-    let non_bundled_count = system_copies.iter().filter(|(_, _, b)| !*b).count();
+    let non_bundled_count = system_copies.iter().filter(|(_, _, b, _)| !*b).count();
     if non_bundled_count == 0 {
         out.push(InstallationRecord {
             target: entry.id.clone(),
@@ -377,6 +478,7 @@ fn find_system_copies(
             moved: false,
             old_location: None,
             interrupted_operation: interrupted.clone(),
+            marker_error: None,
         });
     }
 
@@ -385,10 +487,7 @@ fn find_system_copies(
         std::collections::HashMap::new();
     let mut built = Vec::with_capacity(system_copies.len());
 
-    for (path, is_on_path, bundled) in system_copies {
-        let windows_apps_claude = ctx.platform == "windows"
-            && entry.id == "claude_code"
-            && path_contains_segment_icase(&path, "WindowsApps");
+    for (path, is_on_path, bundled, shadowed_by_windows_apps) in system_copies {
         let method = if bundled {
             "bundled".to_string()
         } else {
@@ -396,13 +495,19 @@ fn find_system_copies(
         };
         *method_counts.entry(method.clone()).or_insert(0) += 1;
 
-        let active = !bundled && !windows_apps_claude && is_on_path && !first_on_path_seen;
+        let active = !bundled && !shadowed_by_windows_apps && is_on_path && !first_on_path_seen;
         if active {
             first_on_path_seen = true;
         }
-        let shadowed = !bundled && (windows_apps_claude || (first_on_path_seen && !active));
+        let shadowed = !bundled && (shadowed_by_windows_apps || (first_on_path_seen && !active));
 
-        let (version, broken) = probe_copy_version(ctx, &entry.id, &path, home_path, &method);
+        let (version, broken) = if opts.probe_versions {
+            probe_copy_version(ctx, &entry.id, &path, home_path, &method)
+        } else if matches!(method.as_str(), "npm" | "npm_local" | "npm_v1") {
+            (exe::package_info(&path).map(|info| info.version), false)
+        } else {
+            (None, false)
+        };
 
         let status = if broken {
             "broken"
@@ -449,6 +554,7 @@ fn find_system_copies(
                 moved: false,
                 old_location: None,
                 interrupted_operation: interrupted.clone(),
+                marker_error: None,
             },
         ));
     }
@@ -469,78 +575,150 @@ fn find_system_copies(
 fn find_portable_copies(
     ctx: &FinderContext,
     harness_filter: Option<&str>,
+    opts: DiscoveryOptions,
     out: &mut Vec<InstallationRecord>,
+    warnings: &mut Vec<String>,
 ) {
     let Some(reg_path) = &ctx.portables_path else {
         return;
     };
-    let Ok(registry) = marker::load_registry(reg_path) else {
-        return;
+    let registry = match marker::load_registry(reg_path) {
+        Ok(reg) => reg,
+        Err(err) => {
+            warnings.push(format!("Could not read {}: {err}", reg_path.display()));
+            return;
+        }
     };
+    let mut seen_folders = HashSet::new();
     for reg_entry in registry.portables {
         let folder = PathBuf::from(&reg_entry.folder);
-        if let Some(copy) = marker::read_any_portable(&folder, &ctx.platform) {
-            if harness_filter.is_some_and(|want| want != copy.harness) {
-                continue;
+        let dedup_key = normalized_key(&canonicalize_clean(&folder), &ctx.platform);
+        if !seen_folders.insert(dedup_key) {
+            continue;
+        }
+        match marker::inspect_any_portable(&folder, &ctx.platform) {
+            Some(Ok(copy)) => {
+                if harness_filter.is_some_and(|want| want != copy.harness) {
+                    continue;
+                }
+                out.push(record_from_portable(ctx, copy, opts));
             }
-            out.push(record_from_portable(ctx, copy));
-        } else {
-            let harness = reg_entry.harness.unwrap_or_else(|| "unknown".to_string());
-            if harness_filter.is_some_and(|want| want != harness) {
-                continue;
+            Some(Err(err)) => {
+                let harness = reg_entry.harness.unwrap_or_else(|| "unknown".to_string());
+                if harness_filter.is_some_and(|want| want != harness) {
+                    continue;
+                }
+                let err_text = err.to_string();
+                warnings.push(format!(
+                    "{}: {err_text}",
+                    folder.join(marker::MARKER_FILE).display()
+                ));
+                let display =
+                    catalog::entry(&harness).map_or_else(|| harness.clone(), |e| e.display.clone());
+                let copy_name = reg_entry.name.unwrap_or_else(|| {
+                    folder
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("portable")
+                        .to_string()
+                });
+                out.push(InstallationRecord {
+                    target: reg_entry.folder.clone(),
+                    harness,
+                    display: display.clone(),
+                    kind: "portable".to_string(),
+                    bundled: false,
+                    method: "portable".to_string(),
+                    name: format!("{display} ({copy_name})"),
+                    folder: Some(reg_entry.folder),
+                    executable: None,
+                    version: None,
+                    latest_version: None,
+                    home: ResolvedHome {
+                        path: None,
+                        source: "portable_marker".to_string(),
+                        conflicts: Vec::new(),
+                        unreadable_sources: vec![err_text.clone()],
+                        exists: false,
+                        size_bytes: 0,
+                        login_present: false,
+                        login_note: None,
+                    },
+                    config: None,
+                    active: false,
+                    status: "broken".to_string(),
+                    origin: reg_entry
+                        .origin
+                        .unwrap_or_else(|| "vago_portable".to_string()),
+                    moved: false,
+                    old_location: None,
+                    interrupted_operation: None,
+                    marker_error: Some(err_text),
+                });
             }
-            let display =
-                catalog::entry(&harness).map_or_else(|| harness.clone(), |e| e.display.clone());
-            let copy_name = reg_entry.name.unwrap_or_else(|| {
-                folder
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("portable")
-                    .to_string()
-            });
-            out.push(InstallationRecord {
-                target: reg_entry.folder.clone(),
-                harness,
-                display: display.clone(),
-                kind: "portable".to_string(),
-                bundled: false,
-                method: reg_entry
-                    .origin
-                    .clone()
-                    .unwrap_or_else(|| "portable".to_string()),
-                name: format!("{display} ({copy_name})"),
-                folder: Some(reg_entry.folder),
-                executable: None,
-                version: None,
-                latest_version: None,
-                home: ResolvedHome {
-                    path: None,
-                    source: "portable_marker".to_string(),
-                    conflicts: Vec::new(),
-                    unreadable_sources: Vec::new(),
-                    exists: false,
-                    size_bytes: 0,
-                    login_present: false,
-                    login_note: None,
-                },
-                config: None,
-                active: false,
-                status: "missing".to_string(),
-                origin: reg_entry
-                    .origin
-                    .unwrap_or_else(|| "vago_portable".to_string()),
-                moved: false,
-                old_location: None,
-                interrupted_operation: None,
-            });
+            None => {
+                let harness = reg_entry.harness.unwrap_or_else(|| "unknown".to_string());
+                if harness_filter.is_some_and(|want| want != harness) {
+                    continue;
+                }
+                let display =
+                    catalog::entry(&harness).map_or_else(|| harness.clone(), |e| e.display.clone());
+                let copy_name = reg_entry.name.unwrap_or_else(|| {
+                    folder
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("portable")
+                        .to_string()
+                });
+                out.push(InstallationRecord {
+                    target: reg_entry.folder.clone(),
+                    harness,
+                    display: display.clone(),
+                    kind: "portable".to_string(),
+                    bundled: false,
+                    method: reg_entry
+                        .origin
+                        .clone()
+                        .unwrap_or_else(|| "portable".to_string()),
+                    name: format!("{display} ({copy_name})"),
+                    folder: Some(reg_entry.folder),
+                    executable: None,
+                    version: None,
+                    latest_version: None,
+                    home: ResolvedHome {
+                        path: None,
+                        source: "portable_marker".to_string(),
+                        conflicts: Vec::new(),
+                        unreadable_sources: Vec::new(),
+                        exists: false,
+                        size_bytes: 0,
+                        login_present: false,
+                        login_note: None,
+                    },
+                    config: None,
+                    active: false,
+                    status: "missing".to_string(),
+                    origin: reg_entry
+                        .origin
+                        .unwrap_or_else(|| "vago_portable".to_string()),
+                    moved: false,
+                    old_location: None,
+                    interrupted_operation: None,
+                    marker_error: None,
+                });
+            }
         }
     }
 }
 
-fn record_from_portable(ctx: &FinderContext, copy: PortableCopy) -> InstallationRecord {
+fn record_from_portable(
+    ctx: &FinderContext,
+    copy: PortableCopy,
+    opts: DiscoveryOptions,
+) -> InstallationRecord {
     let display =
         catalog::entry(&copy.harness).map_or_else(|| copy.harness.clone(), |e| e.display.clone());
-    let home = home::summarize_home(
+    let home = home::summarize_home_options(
         &copy.harness,
         &ctx.platform,
         Some(&copy.home),
@@ -552,6 +730,7 @@ fn record_from_portable(ctx: &FinderContext, copy: PortableCopy) -> Installation
         Vec::new(),
         Vec::new(),
         &copy.login_paths,
+        opts.measure_sizes,
     );
     let config = copy.config.as_ref().map(|path| ResolvedConfig {
         path: Some(path.to_string_lossy().into_owned()),
@@ -562,14 +741,9 @@ fn record_from_portable(ctx: &FinderContext, copy: PortableCopy) -> Installation
         },
         default: false,
     });
-    let interrupted = check_lock_file(&copy.folder.join(".vago").join("lock"));
-    let running = is_home_running(
-        &copy.harness,
-        &ctx.platform,
-        &ctx.vars,
-        &ctx.env,
-        Some(&copy.home),
-    );
+    let interrupted = check_lock_file(&copy.folder.join(".vago").join("lock"), &ctx.pids);
+    let running = opts.check_running
+        && home::has_running_service(&copy.harness, &ctx.vars, Some(&copy.home), &ctx.pids);
     let launcher_exists = copy.launcher.is_file();
     let status = if !launcher_exists {
         "broken"
@@ -606,6 +780,7 @@ fn record_from_portable(ctx: &FinderContext, copy: PortableCopy) -> Installation
         moved: copy.moved,
         old_location: copy.old_location,
         interrupted_operation: interrupted,
+        marker_error: None,
     }
 }
 
@@ -639,7 +814,9 @@ pub fn detect_method(
             {
                 return "npm".to_string();
             }
-            if platform == "linux" {
+            if platform == "linux"
+                && (canonical.starts_with("/usr/bin") || canonical.starts_with("/bin"))
+            {
                 if Path::new("/etc/apt/sources.list.d/claude-code.list").is_file() {
                     return "apt".to_string();
                 }
@@ -692,7 +869,12 @@ pub fn detect_method(
             "unknown".to_string()
         }
         "hermes" => {
-            if platform == "linux" && Path::new("/etc/hermes/image-provenance.json").is_file() {
+            if platform == "linux"
+                && Path::new("/etc/hermes/image-provenance.json").is_file()
+                && (canonical.starts_with("/usr/bin")
+                    || canonical.starts_with("/usr/local/bin")
+                    || canonical.starts_with("/opt/hermes"))
+            {
                 return "docker".to_string();
             }
             if let Some(home) = home_path
@@ -860,28 +1042,35 @@ fn probe_copy_version(
     (probe.version, probe.placeholder || !probe.succeeded)
 }
 
-fn is_home_running(
-    harness: &str,
-    platform: &str,
-    vars: &catalog::Vars,
-    env: &EnvSnapshot,
-    home_path: Option<&Path>,
-) -> bool {
-    let inspection = home::inspect_home(harness, platform, vars, env, home_path, false);
-    inspection.services.iter().any(|svc| svc.running)
-}
-
 fn check_system_interrupted_lock(ctx: &FinderContext, harness: &str) -> Option<String> {
     let data_dir = ctx.vago_data_dir.as_deref()?;
-    check_lock_file(&data_dir.join("locks").join(format!("{harness}.lock")))
+    check_lock_file(
+        &data_dir.join("locks").join(format!("{harness}.lock")),
+        &ctx.pids,
+    )
 }
 
-fn check_lock_file(lock_path: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(lock_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let pid = val.get("pid").and_then(serde_json::Value::as_u64)?;
-    let pid = u32::try_from(pid).ok()?;
-    if home::is_pid_alive(pid) {
+fn check_lock_file(lock_path: &Path, pids: &PidTable) -> Option<String> {
+    let raw = match std::fs::read_to_string(lock_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            return Some(format!(
+                "interrupted operation (unreadable lock file: {err})"
+            ));
+        }
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Some("interrupted operation (corrupt lock file)".to_string());
+    };
+    let Some(pid) = val
+        .get("pid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|p| u32::try_from(p).ok())
+    else {
+        return Some("interrupted operation (lock file missing valid pid)".to_string());
+    };
+    if pids.is_alive(pid) {
         return None;
     }
     let op = val
@@ -895,10 +1084,10 @@ fn match_target<'a>(
     installations: &'a [InstallationRecord],
     target: &str,
     platform: &str,
-) -> Option<&'a InstallationRecord> {
+) -> Result<&'a InstallationRecord, String> {
     // 1. Exact target id match.
     if let Some(found) = installations.iter().find(|r| r.target == target) {
-        return Some(found);
+        return Ok(found);
     }
     // 2. Bare harness id: prefer active non-bundled system, else first non-bundled system, else placeholder.
     if catalog::entry(target).is_some() {
@@ -907,19 +1096,29 @@ fn match_target<'a>(
             .filter(|r| r.harness == target && r.kind == "system" && !r.bundled)
             .collect();
         if let Some(active) = system_matches.iter().find(|r| r.active) {
-            return Some(active);
+            return Ok(active);
         }
         if let Some(first) = system_matches.first() {
-            return Some(first);
+            return Ok(first);
         }
     }
-    // 3. `<harness>@<method>` selector.
-    if let Some((harness, method)) = target.split_once('@')
-        && let Some(found) = installations
+    // 3. `<harness>@<method>` selector (reject ambiguity when multiple copies share a method).
+    if let Some((harness, method)) = target.split_once('@') {
+        let matches: Vec<&InstallationRecord> = installations
             .iter()
-            .find(|r| r.harness == harness && r.method == method && !r.bundled)
-    {
-        return Some(found);
+            .filter(|r| r.harness == harness && r.method == method && !r.bundled)
+            .collect();
+        match matches.as_slice() {
+            [only] => return Ok(only),
+            [_, _, ..] => {
+                let paths: Vec<&str> = matches.iter().map(|r| r.target.as_str()).collect();
+                return Err(format!(
+                    "ambiguous target {target:?}: matches multiple installations ({}); pass the full executable path",
+                    paths.join(", ")
+                ));
+            }
+            [] => {}
+        }
     }
     // 4. Canonical executable path or portable folder path match.
     let needle_key = normalized_key(&canonicalize_clean(Path::new(target)), platform);
@@ -930,13 +1129,25 @@ fn match_target<'a>(
             normalized_key(&canonicalize_clean(Path::new(f)), platform) == needle_key
         })
     }) {
-        return Some(found);
+        return Ok(found);
     }
-    // 5. Portable copy name (exact match inside `"Display (name)"`).
+    // 5. Portable copy name (exact match inside `"Display (name)"`), rejecting ambiguity.
     let suffix = format!("({target})");
-    installations
+    let portable_matches: Vec<&InstallationRecord> = installations
         .iter()
-        .find(|r| r.kind == "portable" && r.name.ends_with(&suffix))
+        .filter(|r| r.kind == "portable" && r.name.ends_with(&suffix))
+        .collect();
+    match portable_matches.as_slice() {
+        [only] => Ok(only),
+        [_, _, ..] => {
+            let folders: Vec<&str> = portable_matches.iter().map(|r| r.target.as_str()).collect();
+            Err(format!(
+                "ambiguous portable name {target:?}: matches multiple folders ({}); pass the folder path",
+                folders.join(", ")
+            ))
+        }
+        [] => Err(format!("installation not found: {target}")),
+    }
 }
 
 #[cfg(test)]
@@ -975,6 +1186,7 @@ mod tests {
             },
             path_env: Some(OsString::new()),
             env: EnvSnapshot::default(),
+            pids: PidTable::from_pids([]),
             portables_path: Some(root.join("vago-data").join("portables.json")),
             vago_data_dir: Some(root.join("vago-data")),
             probe_versions: false,
@@ -1237,5 +1449,129 @@ mod tests {
             lock_file.is_file(),
             "read-only list must never remove locks"
         );
+
+        // Corrupt/truncated lock files must also be reported instead of silently ignored.
+        std::fs::write(&lock_file, "{truncated").unwrap();
+        let corrupt = find_installations(&ctx, Some("codex"));
+        assert!(
+            corrupt.installations[0]
+                .interrupted_operation
+                .as_deref()
+                .is_some_and(|msg| msg.contains("corrupt lock file"))
+        );
+    }
+
+    #[test]
+    fn windows_apps_claude_alias_shadows_real_claude_copies_behind_it() {
+        let dir = TempDir::new("winapps");
+        let winapps = dir.0.join("Local").join("Microsoft").join("WindowsApps");
+        let real_bin = dir.0.join(".local").join("bin");
+        std::fs::create_dir_all(&winapps).unwrap();
+        std::fs::create_dir_all(&real_bin).unwrap();
+        std::fs::write(winapps.join("claude.exe"), b"desktop-alias").unwrap();
+        std::fs::write(real_bin.join("claude.exe"), b"real-cli").unwrap();
+
+        let mut ctx = empty_ctx(&dir.0, "windows");
+        ctx.path_env = Some(std::env::join_paths([winapps.as_path(), real_bin.as_path()]).unwrap());
+        let list = find_installations(&ctx, Some("claude_code"));
+        assert_eq!(
+            list.installations.len(),
+            1,
+            "WindowsApps Desktop alias must not be listed as Claude Code"
+        );
+        assert!(!list.installations[0].active);
+        assert_eq!(list.installations[0].status, "shadowed");
+
+        // Reversed PATH order: real claude comes first -> active & ok.
+        ctx.path_env = Some(std::env::join_paths([real_bin.as_path(), winapps.as_path()]).unwrap());
+        let ok_list = find_installations(&ctx, Some("claude_code"));
+        assert_eq!(ok_list.installations.len(), 1);
+        assert!(ok_list.installations[0].active);
+        assert_eq!(ok_list.installations[0].status, "ok");
+    }
+
+    #[test]
+    fn surfaces_corrupt_registry_incompatible_markers_dedup_and_ambiguous_names() {
+        let dir = TempDir::new("errors");
+        let reg_path = dir.0.join("vago-data").join("portables.json");
+        std::fs::create_dir_all(reg_path.parent().unwrap()).unwrap();
+        std::fs::write(&reg_path, "{ corrupt json").unwrap();
+
+        let ctx = empty_ctx(&dir.0, "linux");
+        let bad_reg = find_installations(&ctx, None);
+        assert!(
+            bad_reg
+                .warnings
+                .iter()
+                .any(|w| w.contains("portables.json")),
+            "expected warning for corrupt portables.json: {:?}",
+            bad_reg.warnings
+        );
+
+        // Two portables with the same name ("work") + one incompatible marker + duplicate registry entry.
+        let box1 = dir.0.join("boxes").join("a");
+        let box2 = dir.0.join("boxes").join("b");
+        let bad_box = dir.0.join("boxes").join("future");
+        std::fs::create_dir_all(box1.join("home")).unwrap();
+        std::fs::create_dir_all(box2.join("home")).unwrap();
+        std::fs::create_dir_all(&bad_box).unwrap();
+        std::fs::write(box1.join("claude"), b"a").unwrap();
+        std::fs::write(box2.join("codex"), b"b").unwrap();
+        let make_marker = |harness: &str, name: &str| {
+            serde_json::json!({
+                "schema": "vago.portable/1",
+                "requires": ["env"],
+                "harness": harness,
+                "name": name,
+                "home": "home",
+                "program": { "source": "npm", "current": "1.0.0" }
+            })
+            .to_string()
+        };
+        std::fs::write(
+            box1.join(marker::MARKER_FILE),
+            make_marker("claude_code", "work"),
+        )
+        .unwrap();
+        std::fs::write(box2.join(marker::MARKER_FILE), make_marker("codex", "work")).unwrap();
+        std::fs::write(
+            bad_box.join(marker::MARKER_FILE),
+            r#"{"schema":"vago.portable/1","requires":["future_flag"],"harness":"pi","name":"f","home":"home","program":{"source":"npm","current":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let reg_doc = serde_json::json!({
+            "schema": "vago.portables/1",
+            "portables": [
+                { "folder": box1.to_string_lossy(), "harness": "claude_code", "name": "work" },
+                { "folder": box1.to_string_lossy(), "harness": "claude_code", "name": "work" },
+                { "folder": box2.to_string_lossy(), "harness": "codex", "name": "work" },
+                { "folder": bad_box.to_string_lossy(), "harness": "pi", "name": "f" }
+            ]
+        });
+        std::fs::write(&reg_path, reg_doc.to_string()).unwrap();
+
+        let list = find_installations(&ctx, None);
+        let portables: Vec<_> = list
+            .installations
+            .iter()
+            .filter(|r| r.kind == "portable")
+            .collect();
+        assert_eq!(
+            portables.len(),
+            3,
+            "duplicate box1 entry must be deduplicated"
+        );
+        let broken_future = portables.iter().find(|r| r.harness == "pi").unwrap();
+        assert_eq!(broken_future.status, "broken");
+        assert!(
+            broken_future
+                .marker_error
+                .as_deref()
+                .is_some_and(|e| e.contains("future_flag"))
+        );
+
+        let err = describe_target(&ctx, "work").unwrap_err();
+        assert!(err.contains("ambiguous"), "{err}");
     }
 }
