@@ -2,23 +2,32 @@
   "app": "Vago",
   "tagPrefix": "v",
   "files": [
-    "Cargo.toml"
+    "package.json",
+    "package-lock.json",
+    "Cargo.toml",
+    "apps/desktop/src-tauri/Cargo.toml",
+    "apps/desktop/src-tauri/tauri.conf.json"
   ],
   "locks": [
     "Cargo.lock"
   ],
   "crates": [
     "vago",
-    "vago-core"
+    "vago-core",
+    "vago-desktop"
   ],
+  "prepare": [],
+  "npm": ".",
   "build": [
-    "cargo build --release --locked -p vago --bin vago"
+    "cargo build --release --locked -p vago --bin vago",
+    "cd apps\\desktop && ..\\..\\node_modules\\.bin\\tauri.cmd build --no-bundle --features custom-protocol -- --locked"
   ],
   "release": [
+    "target/release/vago-ui.exe",
     "target/release/vago.exe",
     "LICENSE"
   ],
-  "exe": "vago.exe",
+  "exe": "vago-ui.exe",
   "checks": [
     "node -e \"const {execFileSync}=require('node:child_process'),p=require('node:path');const ver=execFileSync(process.execPath,['.github/scripts/release.mjs','current'],{encoding:'utf8'}).trim();const out=JSON.parse(execFileSync(p.join(process.env.RELEASE_DIR,'vago.exe'),['--identity'],{encoding:'utf8'}));if(out.name!=='vago'||out.version!==ver||out.target!=='x86_64-pc-windows-msvc')throw new Error(JSON.stringify({expected:ver,out}));console.log(JSON.stringify(out));\""
   ]

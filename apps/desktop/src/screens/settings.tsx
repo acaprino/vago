@@ -1,0 +1,89 @@
+// Settings dialog opened from the command palette or actions bar: appearance, glass, zoom and CLI identity.
+import { useGlass, useWindow } from '@acaprino/imago';
+import { useCommandPalette } from '@acaprino/sigrid/assemblies';
+import { DescriptionList, Dialog, SettingRow } from '@acaprino/sigrid/components';
+import { Button, Column, Icon, Section, Select, Spacer, Switch } from '@acaprino/sigrid/primitives';
+import { ZOOM_OPTIONS, nearestZoomValue } from '../state.ts';
+import type { StartupInfo } from '../types.ts';
+
+interface SettingsDialogProps {
+  readonly open: boolean;
+  readonly onOpenChange: (open: boolean) => void;
+  readonly startup: StartupInfo | null;
+}
+
+export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogProps) {
+  const [glass, setGlass] = useGlass();
+  const window_ = useWindow();
+  const palette = useCommandPalette();
+
+  return (
+    <Dialog
+      open={open}
+      onOpenChange={onOpenChange}
+      title="Settings"
+      description="Appearance, window controls and CLI identity"
+      width="lg"
+      footer={(
+        <>
+          <Spacer />
+          <Button variant="default" onClick={() => onOpenChange(false)}>Close</Button>
+        </>
+      )}
+    >
+      <Column gap="lg">
+        <Section title="Appearance" level={3} icon={<Icon name="appearance" />}>
+          <SettingRow
+            label="Theme"
+            description="Toggle light or dark from the title bar, or choose Light, Dark or System in Commands."
+            control={(
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onOpenChange(false);
+                  palette.setOpen(true);
+                }}
+              >
+                Open commands
+              </Button>
+            )}
+          />
+          {window_.own ? (
+            <SettingRow
+              label="Glass window"
+              description="Windows acrylic behind the page. Applies immediately and persists between starts."
+              control={<Switch aria-label="Glass window" checked={glass} onCheckedChange={setGlass} />}
+            />
+          ) : null}
+          {window_.own ? (
+            <SettingRow
+              label="Window zoom"
+              description="Scales the whole interface. Also available with Ctrl+=, Ctrl+- and Ctrl+0."
+              control={(
+                <Select
+                  aria-label="Window zoom"
+                  size="sm"
+                  options={ZOOM_OPTIONS}
+                  value={nearestZoomValue(window_.zoom)}
+                  onValueChange={(value) => { void window_.setZoom(Number(value)); }}
+                />
+              )}
+            />
+          ) : null}
+        </Section>
+        <Section title="Command line" level={3} icon={<Icon name="terminal" />}>
+          <DescriptionList
+            aria-label="Vago command line identity"
+            items={[
+              { name: 'Program', value: startup?.identity.name ?? 'vago', code: true },
+              { name: 'Version', value: startup?.identity.version ?? '—', code: true },
+              { name: 'Target', value: startup?.identity.target ?? '—', code: true },
+              { name: 'Executable', value: startup?.cli_path ?? 'not connected', code: true },
+            ]}
+          />
+        </Section>
+      </Column>
+    </Dialog>
+  );
+}

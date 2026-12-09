@@ -1,0 +1,45 @@
+{
+  "name": "vago",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "vite --config apps/desktop/vite.config.ts",
+    "build": "tsc --noEmit && vite build --config apps/desktop/vite.config.ts",
+    "desktop": "cargo build -p vago --bin vago && cd apps/desktop && tauri dev",
+    "desktop:build": "npm run build && cargo build -p vago --bin vago && cd apps/desktop && tauri build --debug --no-bundle",
+    "desktop:release": "npm run build && cargo build --release -p vago --bin vago && cd apps/desktop && tauri build --no-bundle --features custom-protocol",
+    "test": "node --experimental-strip-types --test apps/desktop/tests/*.test.ts"
+  },
+  "dependencies": {
+    "@acaprino/imago": "https://github.com/acaprino/imago/releases/download/v0.0.4/acaprino-imago-0.0.4.tgz",
+    "@acaprino/sigrid": "https://github.com/acaprino/sigrid/releases/download/v0.0.25/acaprino-sigrid-0.0.25.tgz",
+    "@tauri-apps/api": "2.12.4",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.12.4",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.3.5"
+  },
+  "imago": {
+    "src": [
+      "apps/desktop/src",
+      "apps/desktop/index.html"
+    ],
+    "tests": [
+      "apps/desktop/tests"
+    ],
+    "cargo": "apps/desktop/src-tauri/Cargo.toml",
+    "agents": [
+      "AGENTS.md",
+      "CLAUDE.md"
+    ]
+  }
+}

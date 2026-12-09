@@ -23,10 +23,12 @@ Status: proposed, nothing is built.
   repository's rules) is kept below.
 - 2026-12-08, this design was reviewed by five readers against the facts reference, Mukade, Muro, Shinatama and the
   suite rules; each finding was checked by two skeptics, and the surviving findings are folded in below.
-- 2026-12-09, the owner settled moving a portable folder (detected and reported in v1, showing old and new paths and
-  how to recover) and Muro's tagline ("Harness plugin manager and harmonizer"), tightened reset recovery, Windows
-  console Ctrl+C handling and path canonicalisation, and created `acaprino/vago` with this document; no open decisions
-  remain.
+- 2026-12-09, the owner settled Muro's tagline ("Harness plugin manager and harmonizer"), tightened reset recovery,
+  Windows console Ctrl+C handling and path canonicalisation, and created `acaprino/vago` with this document; then
+  revised moving a portable folder: once created, a portable copy is completely decoupled from Vago — the user can cut,
+  paste, rename, copy or delete it anywhere (including another drive or computer without Vago), `vago-launch`
+  automatically relocates the harness's internal absolute paths inside the folder on first start at a new path, and
+  Vago can still rediscover it through `vago scan`. No open decisions remain.
 
 ## Problem Statement
 
@@ -56,9 +58,11 @@ In:
   version, executable and home) and the portable copies Vago knows or finds.
 - **On the system**, through the vendor's own method: install, update, repair, clean, reset, uninstall, each where the
   facts it rests on are verified ("Support per harness" says which).
-- **Portable**: install a harness into one folder that holds its program, its runtime when it needs one, its home, a
-  native launcher and a marker; then update, roll back, repair, clean, reset and remove it. The folder works without
-  Vago. Which harnesses get one, and in which phase, is in "Support per harness".
+- **Portable**: install a harness into one self-contained folder that holds its program, its runtime when it needs one,
+  its home, a native launcher and a marker; once created, the folder is decoupled from Vago — it can be moved, renamed,
+  copied to another drive or computer, and run without Vago, while `vago scan` can still find it at any time, and Vago
+  can update, roll back, repair, clean, reset or remove it when pointed at it. Which harnesses get one, and in which
+  phase, is in "Support per harness".
 - A command line and a window, the window being a client of the command line.
 
 Out, each a later decision:
@@ -71,8 +75,6 @@ Out, each a later decision:
   `USERPROFILE` and `HOME` [U]). "What stays outside" lists each.
 - A portable copy that runs the system program with a private home (Shinatama's "System + Box").
 - Shinatama's use of Vago.
-- Moving a portable folder to another place or computer: Vago detects it, names the old and new paths, says what may
-  break and how to recover (move it back or recreate it; decided for v1, below).
 - Background update checks: updates are looked up when the user asks.
 - A release for macOS and Linux: the first version is published for Windows x64 only (phase 1). The macOS and Linux
   rules below are written into the code, and Verify, which runs on Linux, tests the Linux ones.
@@ -314,7 +316,11 @@ D:\Agents\claude-work\
 
 `vago-launch` is a small native program of the Vago repository, copied into the folder under the harness's command
 name (`claude.exe`, `codex.exe`, `opencode.exe`, `pi.exe`, `dsh.exe`, `hermes.exe`, `agy.exe`; without `.exe` on macOS
-and Linux). It reads `vago-portable.json` beside it, clears the inherited variables the marker names, sets the marker's
+and Linux). It is completely decoupled from Vago: it never invokes `vago` and never reads or writes
+`%LOCALAPPDATA%\Vago\portables.json` or any other file outside its own folder. It reads `vago-portable.json` beside
+it; if the folder's current canonical path differs from `last_location`, it first relocates the harness's internal
+absolute paths inside the folder according to the marker's `relocate` rules and updates `last_location` ("Movable,
+copyable and decoupled from Vago", below). It then clears the inherited variables the marker names, sets the marker's
 variables, refuses the guarded subcommands, adds the flags the marker lists, and runs the current version's program
 with the arguments it was given. On macOS and Linux it execs the program: no child and no job, so the process, its
 signals (Ctrl+C, Ctrl+Z) and its exit status are the program's. On Windows it starts the program on the same
@@ -323,13 +329,14 @@ console, installs a `SetConsoleCtrlHandler` callback returning `TRUE` to ignore 
 Claude Code, Codex and Pi interrupt a turn with Ctrl+C), waits, and exits with the program's exit code unchanged. It
 uses no kill-on-close job, so what the harness
 starts on purpose to outlive it (Services, below) survives as it would from a shell. Its own messages (a refusal,
-a moved folder, a broad ACL) go to stderr only: stdout is the program's, and hosts parse it (Muro reads
+a relocation error, a broad ACL warning) go to stderr only: stdout is the program's, and hosts parse it (Muro reads
 `claude plugin list --json`).
 
 - It is native and not a `.cmd` because Muro refuses `.cmd`, `.bat` and `.ps1` as a harness executable, `cmd.exe`
   caps a command line at 8,191 characters, and batch quoting breaks arguments.
-- The folder needs no Vago to run: adding it to `PATH` gives a `claude` that is the portable one. Vago is needed to
-  install, update, repair, clean, reset and remove.
+- The folder is autonomous after creation: it needs no Vago to run, move, rename, copy or delete, and adding it to
+  `PATH` gives a `claude` that is the portable one. Vago is only an optional external tool to create it (or to scan,
+  update, repair, clean, reset and remove it when pointed at the folder).
 - Hosts start the launcher as the harness's executable (Mukade's resume, Muro's plugin commands), so they need not
   compose the variables themselves; `vago env` remains for a host that must start the program directly. The launcher's
   path and the home do not change on update, rollback or reset (the launcher reads `current` itself), so a host stores
@@ -358,11 +365,12 @@ a moved folder, a broad ACL) go to stderr only: stdout is the program's, and hos
 ```json
 {
   "schema": "vago.portable/1",
-  "requires": ["env", "unset", "guards"],
+  "requires": ["env", "unset", "guards", "relocate"],
   "harness": "claude_code",
   "name": "claude-work",
   "made_by": "vago 0.1.0",
   "last_location": "D:\\Agents\\claude-work",
+  "home_path_limit": null,
   "home": "home",
   "program": {
     "source": "npm",
@@ -393,9 +401,13 @@ a moved folder, a broad ACL) go to stderr only: stdout is the program's, and hos
     { "name": "GIT_EDITOR", "if_value_matches": "<Claude Code's helper, from the catalog>" }
   ],
   "guards": [
-    { "command": ["update"], "say": "vago update <folder>" },
-    { "command": ["upgrade"], "say": "vago update <folder>" },
-    { "command": ["install"], "say": "vago update <folder>" }
+    { "command": ["update"], "say": "self-update is disabled in portable mode (update with vago update <folder>)" },
+    { "command": ["upgrade"], "say": "self-update is disabled in portable mode (update with vago update <folder>)" },
+    { "command": ["install"], "say": "self-update is disabled in portable mode (update with vago update <folder>)" }
+  ],
+  "relocate": [
+    { "path": "plugins/installed_plugins.json", "format": "json_paths" },
+    { "path": "plugins/known_marketplaces.json", "format": "json_paths" }
   ],
   "login": ["home/.credentials.json"],
   "services": [
@@ -404,7 +416,12 @@ a moved folder, a broad ACL) go to stderr only: stdout is the program's, and hos
 }
 ```
 
-- The variables are written from the catalog's recipe when the folder is made, so the folder runs without Vago.
+- The variables, guards, `home_path_limit` and `relocate` rules are written from the catalog's recipe when the folder
+  is made, so the folder runs and relocates itself without Vago. `relocate` entries are relative to `home` and name the
+  files where the harness writes absolute paths inside its own home (e.g. Claude Code's `plugins/installed_plugins.json`
+  and `plugins/known_marketplaces.json`; Pi's `sessions/**/*.jsonl` `parentSession` headers and `settings.json`;
+  OpenCode's `config/opencode/opencode.json` `file://` URLs; Codex's `config.toml` and, if verified absolute in phase 5,
+  `state_*.sqlite` `threads.rollout_path`). `vago repair <folder>` refreshes them from the current catalog.
 - `env` values are typed: `{"path": …}` is resolved against the folder, `{"home": …}` against the marker's `home`,
   `{"value": …}` is literal.
 - `home` is where the harness's home lies in the folder, fixed when the folder is made or adopted (`home` for a Claude
@@ -441,8 +458,9 @@ a moved folder, a broad ACL) go to stderr only: stdout is the program's, and hos
    `<folder>\home\.codex\app-server-control\app-server-control.sock` must stay under about 108 characters, so the
    folder can have at most about 50 (Shinatama D15 saw a 163-character socket path fail).
 2. Creates the folder with an owner-only ACL (0700 on macOS and Linux) before it writes anything: the login is a
-   plain-text file in `home\`. `describe`, `list` and the launcher report a broader ACL, and the launcher refuses to
-   start until it is fixed.
+   plain-text file in `home\`. When a folder is later moved or copied onto another drive or removable medium whose
+   destination ACL is broader (including FAT32/exFAT), `describe`, `list` and the launcher warn on stderr about the
+   broader ACL rather than refusing to start, so moving the folder never locks the user out.
 3. Installs the runtime when the harness needs one at run time (Node for Pi and DeepSeek Harness, and for Codex until
    its native binary is started without `codex.js`; Python through uv for Hermes), from the vendor's official archive,
    checked against the vendor's published checksums.
@@ -483,13 +501,30 @@ Login happens at the first start, inside the portable, with the harness's own co
   puts the copy back, never writing over them. Two versions are kept; older ones are left to `clean`. A running
   version is never replaced (Windows locks a running `claude.exe`: npm over it exits 0 and the folder reports the new
   version, but npm cannot remove the running exe and leaves a stray `.claude-code-*` folder, Shinatama D16).
-- **Not movable.** The marker's paths are relative, but the harnesses write absolute ones into their homes: Claude
-  Code records each plugin's folder and a local marketplace's path, and on macOS keys its Keychain login to the
-  folder's path; Hermes's dependency key comes from its checkout path; a Pi fork names its parent session by path.
-  The launcher compares `last_location` with where it is and, when they differ, writes to stderr the old path, the new
-  path, what may break and how to recover (move the folder back to `last_location`, or recreate the portable copy),
-  then starts anyway; `vago describe` reports `"moved": true` with both paths. A `vago relocate`, per harness, is
-  deferred past v1 (after a test of plugins, resume and login). A copied folder holds a copy of the login.
+- **Movable, copyable and decoupled from Vago.** A portable folder is truly portable: once created, the user can move,
+  rename, copy or delete it anywhere (including another drive, removable storage or another computer without Vago), and
+  Vago can still find it whenever the user runs `vago scan`. `vago-launch` never calls Vago and never reads or writes
+  `%LOCALAPPDATA%\Vago\portables.json`; it touches only files inside its own folder. Because harnesses themselves write
+  absolute paths inside `home\` (Claude Code's `plugins/installed_plugins.json` and `plugins/known_marketplaces.json`;
+  Pi's `parentSession` headers and `settings.json`; OpenCode's `file://` entries in `opencode.json`; Codex's
+  `config.toml` and possibly `state_*.sqlite` `threads.rollout_path`), `vago-launch` compares the folder's canonical
+  current path with `last_location` on every start:
+  - When equal: zero overhead, immediate launch.
+  - When different: `vago-launch` acquires `.vago\`'s lock, checks `home_path_limit` if set (refusing with the exact
+    length limit if exceeded, e.g. Codex's ~108-character socket path), then rewrites every path value inside the
+    marker's `relocate` targets that matches the `<last_location>` path prefix (handling Windows `\`, `/` and `file://`
+    forms at path boundaries, skipping paths that already start with the new location so an interrupted move into a
+    subfolder is idempotent, and never touching external paths such as user project repositories). Each modified file is
+    written through a temporary file and renamed atomically, and `last_location` in `vago-portable.json` is updated
+    last via temporary file and rename, so an interrupted relocation retries cleanly on the next start.
+  - Copying a folder creates an independent copy holding a copy of the login: each folder relocates only itself, with
+    no shared registry or ID clash.
+  - Known OS/harness physical limits remain explicit: on macOS Claude Code's Keychain login is keyed outside the folder
+    to `sha256(CLAUDE_CONFIG_DIR)` (on Windows `.credentials.json` lives inside `home\` and moves cleanly with the
+    folder). `vago describe` reports `"moved": true` with both paths if a folder was moved and has not been launched
+    yet; any mutating Vago command runs the same shared relocation routine before acting. Hosts such as Muro and Vago's
+    `portables.json` do not track OS moves automatically: `vago scan <folder>` rediscovers moved or copied folders at
+    their new path.
 - **What stays outside.** Known writes and reads outside the folder are recorded per harness and shown by `describe`
   and in the window. Those shared with the system installation are left to its clean, never deleted by a portable's.
   - Claude Code: its MCP logs under `%LOCALAPPDATA%\claude-cli-nodejs\Cache` (its switch is untested); `child-logs/`,
@@ -595,7 +630,8 @@ One Cargo workspace:
   Shinatama's dependency check, which meets `vago-core` through `mukade`, reads license text only inside a crate's
   own folder.
 - `vago-ops`: the operations, with their plans, process runner, locks, journal and downloads.
-- `vago-launch`: the launcher. It depends only on the marker reader of `vago-core`, and stays small.
+- `vago-launch`: the launcher. It depends only on the marker reader and internal path relocator of `vago-core`, touches
+  nothing outside its own folder, and stays small.
 - `vago` (the command line) and `apps/desktop` (the window, `vago-ui`).
 
 | consumer | takes | how |
@@ -722,7 +758,11 @@ not the owner's daily one.
    drive, one release behind the latest so that every update channel has something to do; the ACL lists only the
    user; sign in, restart, `auth status`; hop a session in with Mukade, from its window and with `--dest-root`, and
    resume it; add it to the released Muro by hand (executable the launcher, root `vago list`'s `config.path`) and
-   apply one plugin; diff `%USERPROFILE%`, `%LOCALAPPDATA%`, `%TEMP%`, the npm global prefix and the user `PATH`
+   apply one plugin; then cut-and-paste the folder to a new path on another folder or drive and launch `<launcher>`
+   directly without Vago: verify auto-relocation updates `last_location` and internal plugin/state paths without
+   touching `%LOCALAPPDATA%\Vago\portables.json`, login still works, plugins still load, resume still works, and
+   `vago scan` rediscovers the moved folder (also verify copying the folder produces an independent working copy); diff
+   `%USERPROFILE%`, `%LOCALAPPDATA%`, `%TEMP%`, the npm global prefix and the user `PATH`
    (`HKCU\Environment\Path`) around a day of use: nothing outside the folder changes but what "What stays outside"
    lists (Codex's `~\.sbx-denybin`). For Claude Code also: one install recorded with the npm that Vago's Node
    carries, its postinstall run and no placeholder left; a `claude --bg` session and `claude remote-control` outlive
@@ -730,7 +770,8 @@ not the owner's daily one.
    `app` run through the launcher (with `--no-daemon`) for the day and for at least the daemon's `update_interval`
    when `app-server-daemon\settings.json` names one, recorded with whether a daemon started anyway; no newer version
    under `versions\` or `packages\app-server-daemon\releases`; `%LOCALAPPDATA%\Programs\OpenAI\Codex` and `~\.codex`
-   unchanged; the startup check offers no update. This run settles the [U] keys of Codex's `config.toml`; if any of
+   unchanged; the startup check offers no update; and whether `state_*.sqlite` `threads.rollout_path` holds absolute
+   paths is settled and handled by relocation. This run settles the [U] keys of Codex's `config.toml`; if any of
    it fails, Codex portable is not offered.
 6. **The window**, over what phases 3 to 5 made; `release.json` takes `vago-ui.exe` as its `exe`. A part Sigrid lacks
    (a plan with sizes, streamed progress, a history list) is first added to Sigrid, generic, and reaches Vago through
@@ -739,7 +780,9 @@ not the owner's daily one.
    recorded under `docs/verification`.
 7. **More harnesses.** OpenCode, Pi and DeepSeek Harness, system and portable (Pi and DeepSeek Harness with their own
    Node); then Hermes and Antigravity CLI on the system, and as portable copies once their open questions are answered
-   by a recorded run. Gate: phase 4's for each harness and method added, phase 5's for each portable. A reset that
+   by a recorded run. Gate: phase 4's for each harness and method added, phase 5's (including the real cut-and-paste
+   move test without Vago — with forked sessions for Pi and plugin entries in `opencode.json` for OpenCode) for each
+   portable. A reset that
    rests on a [U] fact stays refused until such a run verifies it: a Windows managed Pi (its `shellPath`), Hermes
    (whether it starts on the emptied home after `hermes pm repair`), DeepSeek Harness (whether a running `dsh` is
    detected).
@@ -820,10 +863,14 @@ Decided by the owner on 2026-12-08:
 
 Decided by the owner on 2026-12-09:
 
-4. **Moving a portable folder is detected and reported in v1**, not relocated automatically: the launcher and
-   `describe` compare the folder's current path with `last_location`, name both the old and new paths, state what may
-   break, and tell the user how to recover (move the folder back or recreate the portable copy). Per-harness
-   `vago relocate` stays out of v1.
+4. **Portable folders are truly movable, copyable and decoupled from Vago in v1.** Once created, a portable folder is
+   autonomous: the user can cut-and-paste, rename, copy or delete it anywhere (including another drive, removable
+   storage or another computer without Vago). `vago-launch` never invokes Vago and never reads or writes
+   `%LOCALAPPDATA%\Vago\portables.json`; on first start at a new path (`current_dir != last_location`), it atomically
+   rewrites the harness's internal absolute paths inside `home\` from the marker's `relocate` rules and updates
+   `last_location`. A broader ACL inherited after moving to another drive or removable medium warns on stderr instead
+   of blocking launch. Vago rediscovers moved or copied folders whenever the user runs `vago scan`. Every v1 portable
+   harness must pass a real move test (without Vago) in its phase 5 or phase 7 gate.
 5. **Muro's tagline is "Harness plugin manager and harmonizer"** (replacing "Harness manager" in Muro's `README.md`
    and desktop/CLI docs in phase 8, or earlier on Muro's `develop`).
 

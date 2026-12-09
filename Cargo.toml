@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/vago-core", "crates/vago"]
-default-members = ["crates/vago-core", "crates/vago"]
+members = ["crates/vago-core", "crates/vago", "apps/desktop/src-tauri"]
+default-members = ["crates/vago-core", "crates/vago", "apps/desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

@@ -38,11 +38,11 @@
 ## Verify on develop is minimal (the owner's rule, 2026-12-04)
 
 "In develop i test devono essere minimi, sia in termini di tempo che di risorse che di soldi, di costo." Verify
-(`.github/verify.json`) runs one `checks` job on `ubuntu-latest`: formatting, Rust tests on fixtures without network,
-and `cargo clippy` for the host and for `x86_64-pc-windows-msvc` (plus `imago-check`, `sigrid-check`, typecheck and
-`npm test` once phase 6 adds `apps/desktop`). A separate `windows` clippy job is added only if a dependency cannot be
-compiled for Windows on Linux. No browser, no window, no build of the page or the app: the program is built only by the
-release. A new heavy check goes to the release if it proves the published program, otherwise nowhere.
+(`.github/verify.json`) runs one `checks` job on `ubuntu-latest`: `imago-check`, `sigrid-check`, typecheck, `npm test`,
+formatting, Rust tests on fixtures without network, and `cargo clippy` for the host and for `x86_64-pc-windows-msvc`. A
+separate `windows` clippy job is added only if a dependency cannot be compiled for Windows on Linux. No browser, no
+window, no build of the page or the app: the program is built only by the release. A new heavy check goes to the release
+if it proves the published program, otherwise nowhere.
 
 ## One look for the whole suite (the owner's rule, 2026-11-23)
 
