@@ -24,8 +24,9 @@ Status: proposed, nothing is built.
 - 2026-12-08, this design was reviewed by five readers against the facts reference, Mukade, Muro, Shinatama and the
   suite rules; each finding was checked by two skeptics, and the surviving findings are folded in below.
 - 2026-12-09, the owner settled moving a portable folder (detected and reported in v1, showing old and new paths and
-  how to recover), tightened reset recovery, Windows console Ctrl+C handling and path canonicalisation, and created
-  `acaprino/vago` with this document; Muro's tagline stays the one open decision.
+  how to recover) and Muro's tagline ("Harness plugin manager and harmonizer"), tightened reset recovery, Windows
+  console Ctrl+C handling and path canonicalisation, and created `acaprino/vago` with this document; no open decisions
+  remain.
 
 ## Problem Statement
 
@@ -748,7 +749,8 @@ not the owner's daily one.
    `kind: "system"` record that is not bundled, preferring `active`, never a portable or a bundled copy, else the
    single placeholder record; a portable copy is an ordinary target (executable its launcher, root its
    `config.path`), and one whose folder is gone is shown as missing and skipped by the overlap check; Muro runs the
-   bundled `vago` only for read-only commands, which list the user's portable copies whatever the data folder. Mukade
+   bundled `vago` only for read-only commands, which list the user's portable copies whatever the data folder; Muro
+   updates its tagline and docs from "Harness manager" to "Harness plugin manager and harmonizer". Mukade
    drops its install dialog, its sandboxes (adopted by Vago, each folder first added to the kept scan folders of
    Mukade's window so that it stays a hop destination), `sandbox_install` and `system_install_command` with their
    serve requests, Tauri commands and Harnesses-page controls; `tests/live_table.rs` compares the live runner's table
@@ -793,7 +795,8 @@ not the owner's daily one.
   owner's merge into `main`) and Muro's next build, which takes the latest production release and never a
   pre-release; it reaches Mukade after its pin moves to the new tag, and Shinatama after its pin of Mukade moves.
   Every `vago-core` change Mukade's release needs waits for a Vago release.
-- **Names.** Muro's tagline "Harness manager" names what Vago now is.
+- **Names.** Muro's current tagline "Harness manager" names what Vago now is; in phase 8 Muro updates its tagline and
+  docs to "Harness plugin manager and harmonizer".
 
 ## Decided
 
@@ -821,7 +824,9 @@ Decided by the owner on 2026-12-09:
    `describe` compare the folder's current path with `last_location`, name both the old and new paths, state what may
    break, and tell the user how to recover (move the folder back or recreate the portable copy). Per-harness
    `vago relocate` stays out of v1.
+5. **Muro's tagline is "Harness plugin manager and harmonizer"** (replacing "Harness manager" in Muro's `README.md`
+   and desktop/CLI docs in phase 8, or earlier on Muro's `develop`).
 
 ## Open decisions for the owner
 
-1. Muro's tagline once Vago exists.
+None.
