@@ -225,9 +225,7 @@ pub fn resolve_system_config(
     vars: &catalog::Vars,
     env: &EnvSnapshot,
 ) -> Option<ResolvedConfig> {
-    if catalog::entry(harness)?.config.is_none() {
-        return None;
-    }
+    catalog::entry(harness)?.config.as_ref()?;
     if harness == "opencode" {
         if let Some(xdg) = env.process_var("XDG_CONFIG_HOME", platform) {
             return Some(ResolvedConfig {
@@ -672,7 +670,7 @@ fn detect_co_tenants(
             let vscode_present = vars
                 .home
                 .as_deref()
-                .is_some_and(|h| has_vscode_claude_extension(h));
+                .is_some_and(has_vscode_claude_extension);
             out.push(CoTenant {
                 name: "VS Code Claude Code extension".to_string(),
                 present: vscode_present,

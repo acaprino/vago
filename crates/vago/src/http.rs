@@ -39,12 +39,9 @@ pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let detail = if stderr.is_empty() {
-            format!(
-                "exit code {}",
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "signal".to_string(), |c| c.to_string())
+            output.status.code().map_or_else(
+                || "stopped by signal".to_string(),
+                |code| format!("exit code {code}"),
             )
         } else {
             stderr

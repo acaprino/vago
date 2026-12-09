@@ -853,7 +853,7 @@ mod tests {
         )
         .unwrap();
 
-        let scanned = scan_folders(&[mukade_data.0.clone()], "windows");
+        let scanned = scan_folders(std::slice::from_ref(&mukade_data.0), "windows");
         assert_eq!(scanned.len(), 1);
         assert_eq!(scanned[0].origin, "mukade_sandbox");
         assert_eq!(scanned[0].harness, "claude_code");
@@ -888,7 +888,10 @@ mod tests {
             services: Vec::new(),
         };
 
-        assert_eq!(merge_into_registry(&mut reg, &[copy.clone()], "linux"), 1);
+        assert_eq!(
+            merge_into_registry(&mut reg, std::slice::from_ref(&copy), "linux"),
+            1
+        );
         assert_eq!(merge_into_registry(&mut reg, &[copy], "linux"), 0);
         save_registry(&reg_path, &reg).unwrap();
 
