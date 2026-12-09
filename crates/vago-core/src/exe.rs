@@ -427,7 +427,8 @@ pub fn probe_version_with_env(
     }
     hide_console_window(&mut command);
 
-    let Ok(mut child) = command.spawn() else {
+    let deadline = Instant::now().checked_add(timeout);
+    let Ok(mut child) = retry_executable_busy(|| command.spawn(), deadline) else {
         return VersionProbe {
             version: None,
             succeeded: false,
@@ -437,7 +438,6 @@ pub fn probe_version_with_env(
     let stdout = child.stdout.take().map(drain_pipe);
     let stderr = child.stderr.take().map(drain_pipe);
 
-    let deadline = Instant::now().checked_add(timeout);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -491,6 +491,31 @@ pub fn probe_version_with_env(
         version,
         succeeded: !placeholder,
         placeholder,
+    }
+}
+
+const MAX_BUSY_ATTEMPTS: usize = 8;
+
+/// Retry a spawn when Linux returns `ETXTBSY` (`ExecutableFileBusy`) while another thread is
+/// mid-`fork`/`exec` after writing an executable file.
+fn retry_executable_busy<T>(
+    mut op: impl FnMut() -> std::io::Result<T>,
+    deadline: Option<Instant>,
+) -> std::io::Result<T> {
+    const BACKOFF: Duration = Duration::from_millis(10);
+    let mut attempts = 0;
+    loop {
+        match op() {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempts + 1 < MAX_BUSY_ATTEMPTS
+                    && deadline.is_none_or(|limit| Instant::now() < limit) =>
+            {
+                attempts += 1;
+                std::thread::sleep(BACKOFF);
+            }
+            result => return result,
+        }
     }
 }
 
@@ -1213,5 +1238,74 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "probe must return after DRAIN_AFTER_EXIT instead of waiting for grandchild"
         );
+    }
+
+    #[test]
+    fn retry_executable_busy_retries_busy_and_stops_on_other_errors_or_deadline() {
+        let mut calls = 0;
+        let ok = retry_executable_busy(
+            || {
+                calls += 1;
+                if calls < 3 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::ExecutableFileBusy,
+                        "busy",
+                    ))
+                } else {
+                    Ok("spawned")
+                }
+            },
+            Some(Instant::now() + Duration::from_secs(1)),
+        );
+        assert_eq!(ok.expect("recovers after transient ETXTBSY"), "spawned");
+        assert_eq!(calls, 3);
+
+        let mut other_calls = 0;
+        let not_found: std::io::Result<()> = retry_executable_busy(
+            || {
+                other_calls += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+            },
+            Some(Instant::now() + Duration::from_secs(1)),
+        );
+        assert_eq!(
+            not_found.expect_err("non-busy error fails fast").kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert_eq!(other_calls, 1);
+
+        let mut expired_calls = 0;
+        let expired: std::io::Result<()> = retry_executable_busy(
+            || {
+                expired_calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "busy",
+                ))
+            },
+            Some(Instant::now()),
+        );
+        assert_eq!(
+            expired.expect_err("expired deadline does not retry").kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(expired_calls, 1);
+
+        let mut exhausted_calls = 0;
+        let exhausted: std::io::Result<()> = retry_executable_busy(
+            || {
+                exhausted_calls += 1;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    "busy",
+                ))
+            },
+            None,
+        );
+        assert_eq!(
+            exhausted.expect_err("stops after max busy attempts").kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(exhausted_calls, MAX_BUSY_ATTEMPTS);
     }
 }
