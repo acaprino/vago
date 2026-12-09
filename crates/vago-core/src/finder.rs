@@ -1468,8 +1468,9 @@ mod tests {
         let real_bin = dir.0.join(".local").join("bin");
         std::fs::create_dir_all(&winapps).unwrap();
         std::fs::create_dir_all(&real_bin).unwrap();
-        std::fs::write(winapps.join("claude.exe"), b"desktop-alias").unwrap();
-        std::fs::write(real_bin.join("claude.exe"), b"real-cli").unwrap();
+        // Match DEFAULT_WINDOWS_PATHEXT uppercase `.EXE` on case-sensitive Unix test filesystems.
+        std::fs::write(winapps.join("claude.EXE"), b"desktop-alias").unwrap();
+        std::fs::write(real_bin.join("claude.EXE"), b"real-cli").unwrap();
 
         let mut ctx = empty_ctx(&dir.0, "windows");
         ctx.path_env = Some(std::env::join_paths([winapps.as_path(), real_bin.as_path()]).unwrap());
