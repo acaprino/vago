@@ -66,7 +66,10 @@ pub(crate) fn run<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliErr
             if !rest.is_empty() {
                 return Err(CliError::UnexpectedArguments("--version"));
             }
-            write_stdout(out, format_args!("{} {}\n", vago_core::NAME, vago_core::VERSION))
+            write_stdout(
+                out,
+                format_args!("{} {}\n", vago_core::NAME, vago_core::VERSION),
+            )
         }
         "-h" | "--help" | "help" => {
             if !rest.is_empty() {
