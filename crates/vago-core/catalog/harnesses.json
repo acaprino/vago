@@ -1,0 +1,255 @@
+{
+  "schema": "vago.harness-catalog/1",
+  "description": "The seven coding-agent harnesses managed by Vago: canonical command names, install locations, homes, configuration folders, npm packages, and verified update-disabling switches.",
+  "expansions": {
+    "{home}": "USERPROFILE on Windows, HOME elsewhere",
+    "{app_data}": "APPDATA (Windows only; a location using it is skipped elsewhere)",
+    "{local_app_data}": "LOCALAPPDATA (Windows only; a location using it is skipped elsewhere)",
+    "{xdg_data_home}": "XDG_DATA_HOME, else {home}/.local/share",
+    "{xdg_config_home}": "XDG_CONFIG_HOME, else {home}/.config"
+  },
+  "harnesses": [
+    {
+      "id": "claude_code",
+      "display": "Claude Code",
+      "binary": {
+        "name": "claude",
+        "locations": {
+          "windows": ["{home}/.local/bin/claude.exe", "{home}/.local/bin/claude"],
+          "macos": ["{home}/.local/bin/claude"],
+          "linux": ["{home}/.local/bin/claude"]
+        },
+        "beside_store": {
+          "windows": ["claude.exe", "bin/claude.exe", ".local/bin/claude.exe"],
+          "macos": ["claude", "bin/claude", ".local/bin/claude"],
+          "linux": ["claude", "bin/claude", ".local/bin/claude"]
+        }
+      },
+      "home": {
+        "env": "CLAUDE_CONFIG_DIR",
+        "default": "{home}/.claude"
+      },
+      "config": {
+        "env": "CLAUDE_CONFIG_DIR",
+        "default": "{home}/.claude"
+      },
+      "npm_package": "@anthropic-ai/claude-code",
+      "update_switches": {
+        "env": {
+          "DISABLE_AUTOUPDATER": "1",
+          "DISABLE_UPDATES": "1"
+        }
+      }
+    },
+    {
+      "id": "codex",
+      "display": "Codex CLI",
+      "binary": {
+        "name": "codex",
+        "locations": {
+          "windows": ["{local_app_data}/Programs/OpenAI/Codex/bin/codex.exe"],
+          "macos": ["{home}/.local/bin/codex"],
+          "linux": ["{home}/.local/bin/codex"]
+        },
+        "beside_store": {
+          "windows": ["codex.exe", "bin/codex.exe"],
+          "macos": ["codex", "bin/codex"],
+          "linux": ["codex", "bin/codex"]
+        }
+      },
+      "home": {
+        "env": "CODEX_HOME",
+        "default": "{home}/.codex"
+      },
+      "config": {
+        "env": "CODEX_HOME",
+        "default": "{home}/.codex"
+      },
+      "npm_package": "@openai/codex",
+      "update_switches": {
+        "env": {}
+      }
+    },
+    {
+      "id": "opencode",
+      "display": "OpenCode",
+      "binary": {
+        "name": "opencode",
+        "locations": {
+          "windows": [
+            "{app_data}/npm/node_modules/@opencode/cli/bin/opencode.exe",
+            "{app_data}/npm/opencode.cmd",
+            "{home}/.opencode/bin/opencode.exe"
+          ],
+          "macos": ["{home}/.opencode/bin/opencode"],
+          "linux": ["{home}/.opencode/bin/opencode"]
+        },
+        "beside_store": {
+          "windows": [
+            "opencode.exe",
+            "bin/opencode.exe",
+            "resources/opencode-cli/opencode.exe",
+            ".opencode/bin/opencode.exe",
+            "opencode.cmd",
+            "bin/opencode.cmd"
+          ],
+          "macos": [
+            "opencode",
+            "bin/opencode",
+            "resources/opencode-cli/opencode",
+            ".opencode/bin/opencode"
+          ],
+          "linux": [
+            "opencode",
+            "bin/opencode",
+            "resources/opencode-cli/opencode",
+            ".opencode/bin/opencode"
+          ]
+        }
+      },
+      "home": {
+        "default": "{xdg_data_home}/opencode",
+        "extra_envs": [
+          "XDG_DATA_HOME",
+          "XDG_CONFIG_HOME",
+          "XDG_STATE_HOME",
+          "XDG_CACHE_HOME"
+        ]
+      },
+      "config": {
+        "default": "{xdg_config_home}/opencode"
+      },
+      "npm_package": "@opencode/cli",
+      "update_switches": {
+        "env": {
+          "OPENCODE_DISABLE_AUTOUPDATE": "1"
+        }
+      }
+    },
+    {
+      "id": "pi",
+      "display": "Pi",
+      "binary": {
+        "name": "pi",
+        "locations": {
+          "windows": [
+            "{home}/.pi/agent/bin/pi.cmd",
+            "{app_data}/npm/pi.cmd"
+          ],
+          "macos": ["{home}/.pi/agent/bin/pi"],
+          "linux": ["{home}/.pi/agent/bin/pi"]
+        },
+        "beside_store": {
+          "windows": ["bin/pi.cmd", "pi.cmd"],
+          "macos": ["bin/pi", "pi"],
+          "linux": ["bin/pi", "pi"]
+        }
+      },
+      "home": {
+        "env": "PI_CODING_AGENT_DIR",
+        "default": "{home}/.pi/agent"
+      },
+      "config": {
+        "env": "PI_CODING_AGENT_DIR",
+        "default": "{home}/.pi/agent"
+      },
+      "npm_package": "@earendil-works/pi-coding-agent",
+      "update_switches": {
+        "env": {
+          "PI_OFFLINE": "1",
+          "PI_SKIP_VERSION_CHECK": "1"
+        }
+      }
+    },
+    {
+      "id": "hermes",
+      "display": "Hermes Agent",
+      "binary": {
+        "name": "hermes",
+        "locations": {
+          "windows": [
+            "{local_app_data}/hermes/bin/hermes.exe",
+            "{local_app_data}/hermes/hermes-agent/.hermes/bin/hermes.exe"
+          ],
+          "macos": ["{home}/.local/bin/hermes"],
+          "linux": ["{home}/.local/bin/hermes"]
+        },
+        "beside_store": {
+          "windows": ["bin/hermes.exe", "hermes-agent/.hermes/bin/hermes.exe"],
+          "macos": ["bin/hermes"],
+          "linux": ["bin/hermes"]
+        }
+      },
+      "home": {
+        "env": "HERMES_HOME",
+        "default": "{home}/.hermes",
+        "default_on": {
+          "windows": "{local_app_data}/hermes"
+        }
+      },
+      "config": {
+        "env": "HERMES_HOME",
+        "default": "{home}/.hermes",
+        "default_on": {
+          "windows": "{local_app_data}/hermes"
+        }
+      },
+      "npm_package": null,
+      "update_switches": {
+        "env": {}
+      }
+    },
+    {
+      "id": "deepseek_harness",
+      "display": "DeepSeek Harness",
+      "binary": {
+        "name": "dsh",
+        "locations": {
+          "windows": ["{app_data}/npm/dsh.cmd"],
+          "macos": [],
+          "linux": []
+        },
+        "beside_store": {
+          "windows": ["dsh.cmd", "bin/dsh.cmd"],
+          "macos": ["dsh", "bin/dsh"],
+          "linux": ["dsh", "bin/dsh"]
+        }
+      },
+      "home": {
+        "env": "DSH_HOME",
+        "default": "{home}/.dsh"
+      },
+      "npm_package": "@deepseek-ai/dsh",
+      "update_switches": {
+        "env": {}
+      }
+    },
+    {
+      "id": "antigravity",
+      "display": "Antigravity CLI",
+      "binary": {
+        "name": "agy",
+        "locations": {
+          "windows": [
+            "{local_app_data}/agy/bin/agy.exe",
+            "{local_app_data}/Microsoft/WinGet/Links/agy.exe"
+          ],
+          "macos": ["{home}/.local/bin/agy"],
+          "linux": ["{home}/.local/bin/agy"]
+        }
+      },
+      "home": {
+        "default": "{home}/.gemini/antigravity-cli"
+      },
+      "config": {
+        "default": "{home}/.gemini/config"
+      },
+      "npm_package": null,
+      "update_switches": {
+        "env": {
+          "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
+        }
+      }
+    }
+  ]
+}

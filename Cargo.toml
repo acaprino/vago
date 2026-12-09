@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/vago-core", "crates/vago", "apps/desktop/src-tauri"]
+default-members = ["crates/vago-core", "crates/vago", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+repository = "https://github.com/acaprino/vago"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"

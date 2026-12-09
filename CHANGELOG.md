@@ -1,0 +1,20 @@
+# Changelog
+
+One section per release, newest first: `## <version>` and what changed for whoever uses the app. The section of the
+version the files hold is the release's notes on GitHub; the pull request into main is refused without it.
+
+## 0.1.0
+
+- First release of the `vago` command line and `vago-ui` desktop app (built on Imago and Sigrid), packaged in the
+  Windows x64 portable archive and installer.
+- `vago list [<harness>] [--check-updates] [--json]` discovers installed coding-agent harnesses (Claude Code, Codex,
+  OpenCode, Pi, Hermes, DeepSeek Harness and Antigravity CLI) across `PATH`, shims and standard locations, probes their
+  versions and optionally checks upstream feeds for updates.
+- `vago describe <target> [--json]` inspects an installation's executable, home directory layout, bounded directory
+  sizes and markers.
+- `vago scan <folder>... [--json]` scans folders for portable and Mukade harness markers and registers discovered
+  portable homes.
+- `vago versions <harness> [--offline] [--json]` queries available versions from upstream feeds, alongside
+  `--identity`, `--version` and `--help`.
+- `vago-core` library crate exposing the embedded harness catalog, executable finder, home resolver/inspector, portable
+  marker scanner and version feed parsers.
