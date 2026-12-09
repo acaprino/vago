@@ -41,7 +41,10 @@ fn identity_rejects_extra_arguments() {
 fn version_and_help_succeed() {
     let (code, stdout, stderr) = run_vago(&["--version"]);
     assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(stdout.trim_end(), format!("vago {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        stdout.trim_end(),
+        format!("vago {}", env!("CARGO_PKG_VERSION"))
+    );
 
     let (code, _, stderr) = run_vago(&["--version", "extra"]);
     assert_ne!(code, Some(0));
