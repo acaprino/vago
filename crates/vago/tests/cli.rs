@@ -216,5 +216,27 @@ fn list_describe_scan_and_versions_work_on_fixture_environment() {
         "{stdout}"
     );
 
+    // 7. Leading `~/` expands against HOME / USERPROFILE in `vago scan`.
+    let tilde_box = root.join("tilde-boxes").join("codex-home");
+    std::fs::create_dir_all(tilde_box.join("home")).unwrap();
+    let codex_launcher = if cfg!(windows) { "codex.exe" } else { "codex" };
+    std::fs::write(tilde_box.join(codex_launcher), b"launcher").unwrap();
+    std::fs::write(
+        tilde_box.join("vago-portable.json"),
+        r#"{
+              "schema": "vago.portable/1",
+              "requires": ["env"],
+              "harness": "codex",
+              "name": "codex-tilde",
+              "home": "home",
+              "program": { "source": "npm", "current": "0.175.0" }
+            }"#,
+    )
+    .unwrap();
+    let (code, stdout, stderr) = run_isolated(&["scan", "--json", "--", "~/tilde-boxes"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains("\"added\": 1"), "{stdout}");
+    assert!(stdout.contains("codex-tilde"), "{stdout}");
+
     let _ = std::fs::remove_dir_all(&root);
 }

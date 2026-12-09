@@ -508,6 +508,13 @@ mod tests {
                 PathBuf::from("/local-app-data/Microsoft/WinGet/Links/agy.exe"),
             ]
         );
+        assert_eq!(
+            binary_candidates_with("pi", "windows", &v),
+            vec![
+                PathBuf::from("/home/user/.pi/agent/bin/pi.cmd"),
+                PathBuf::from("/app-data/npm/pi.cmd"),
+            ]
+        );
         assert!(binary_candidates_with("unknown", "linux", &v).is_empty());
         assert!(
             engines_beside_store("claude_code", "windows")

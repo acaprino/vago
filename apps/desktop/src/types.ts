@@ -53,6 +53,7 @@ export interface ResolvedHome {
   readonly unreadable_sources?: readonly string[];
   readonly exists: boolean;
   readonly size_bytes: number;
+  readonly size_approximate?: boolean;
   readonly login_present: boolean;
   readonly login_note?: string | null;
 }
@@ -100,6 +101,7 @@ export interface HomePart {
   readonly verified: boolean;
   readonly exists: boolean;
   readonly size_bytes: number;
+  readonly size_approximate?: boolean;
 }
 
 export interface CoTenant {

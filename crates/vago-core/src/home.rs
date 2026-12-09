@@ -55,6 +55,10 @@ pub struct HomeConflict {
     pub path: String,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Resolved home path with provenance, disagreements, size, and login presence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedHome {
@@ -65,6 +69,8 @@ pub struct ResolvedHome {
     pub unreadable_sources: Vec<String>,
     pub exists: bool,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub size_approximate: bool,
     pub login_present: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_note: Option<String>,
@@ -87,6 +93,8 @@ pub struct HomePart {
     pub verified: bool,
     pub exists: bool,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub size_approximate: bool,
 }
 
 /// Another program sharing the same harness home.
@@ -196,6 +204,20 @@ pub fn resolve_system_home_options(
     env: &EnvSnapshot,
     measure_size: bool,
 ) -> ResolvedHome {
+    resolve_system_home_with_budget(harness, platform, vars, env, measure_size.then_some(None))
+}
+
+/// Variant of [`resolve_system_home`] with an optional time budget for the recursive size walk:
+/// `None` skips measurement, `Some(None)` walks without a deadline, and `Some(Some(limit))` stops
+/// early once `limit` elapses and marks `size_approximate = true`.
+#[must_use]
+pub fn resolve_system_home_with_budget(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+    size_budget: Option<Option<Duration>>,
+) -> ResolvedHome {
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut unreadable_sources = Vec::new();
 
@@ -268,7 +290,7 @@ pub fn resolve_system_home_options(
             ("unknown".to_string(), None, Vec::new())
         };
 
-    summarize_home_options(
+    summarize_home_with_budget(
         harness,
         platform,
         winning_path.as_deref(),
@@ -276,7 +298,7 @@ pub fn resolve_system_home_options(
         conflicts,
         unreadable_sources,
         &[],
-        measure_size,
+        size_budget,
     )
 }
 
@@ -384,10 +406,37 @@ pub fn summarize_home_options(
     extra_login_paths: &[PathBuf],
     measure_size: bool,
 ) -> ResolvedHome {
+    summarize_home_with_budget(
+        harness,
+        platform,
+        home_path,
+        source,
+        conflicts,
+        unreadable_sources,
+        extra_login_paths,
+        measure_size.then_some(None),
+    )
+}
+
+/// Variant of [`summarize_home`] with an optional time budget for the recursive size walk:
+/// `None` skips measurement, `Some(None)` walks without a deadline, and `Some(Some(limit))` stops
+/// early once `limit` elapses and marks `size_approximate = true`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn summarize_home_with_budget(
+    harness: &str,
+    platform: &str,
+    home_path: Option<&Path>,
+    source: String,
+    conflicts: Vec<HomeConflict>,
+    unreadable_sources: Vec<String>,
+    extra_login_paths: &[PathBuf],
+    size_budget: Option<Option<Duration>>,
+) -> ResolvedHome {
     let exists = home_path.is_some_and(Path::exists);
-    let size_bytes = if measure_size {
-        home_path.map_or(0, |path| {
-            let mut total = dir_size_bytes(path);
+    let (size_bytes, size_approximate) = match size_budget {
+        Some(budget) => home_path.map_or((0, false), |path| {
+            let (mut total, approx) = dir_size_bytes_bounded(path, budget);
             // Claude Code's default home spans ~/.claude/ and ~/.claude.json beside it.
             if harness == "claude_code"
                 && source == "default"
@@ -395,10 +444,9 @@ pub fn summarize_home_options(
             {
                 total = total.saturating_add(file_size_bytes(&parent.join(".claude.json")));
             }
-            total
-        })
-    } else {
-        0
+            (total, approx)
+        }),
+        None => (0, false),
     };
     let (login_present, login_note) = detect_login(harness, platform, home_path, extra_login_paths);
     ResolvedHome {
@@ -408,6 +456,7 @@ pub fn summarize_home_options(
         unreadable_sources,
         exists,
         size_bytes,
+        size_approximate,
         login_present,
         login_note,
     }
@@ -446,8 +495,34 @@ pub fn inspect_home_with_pids(
     is_default_home: bool,
     pids: &PidTable,
 ) -> HomeInspection {
+    inspect_home_with_budget(
+        harness,
+        platform,
+        vars,
+        env,
+        home_path,
+        is_default_home,
+        pids,
+        None,
+    )
+}
+
+/// Inspect a resolved home directory using a pre-captured [`PidTable`] and an optional per-entry
+/// time budget for recursive directory size walks.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_home_with_budget(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+    home_path: Option<&Path>,
+    is_default_home: bool,
+    pids: &PidTable,
+    size_budget: Option<Duration>,
+) -> HomeInspection {
     let parts = home_path.map_or_else(Vec::new, |path| {
-        collect_home_parts(harness, path, is_default_home)
+        collect_home_parts(harness, path, is_default_home, size_budget)
     });
     let credential_overrides = detect_credential_overrides(harness, platform, env);
     let (hermes_profiles, hermes_active_profile) = if harness == "hermes" {
@@ -455,7 +530,14 @@ pub fn inspect_home_with_pids(
     } else {
         (Vec::new(), None)
     };
-    let co_tenants = detect_co_tenants(harness, platform, vars, home_path, &hermes_profiles);
+    let co_tenants = detect_co_tenants(
+        harness,
+        platform,
+        vars,
+        home_path,
+        &hermes_profiles,
+        size_budget,
+    );
     let services = detect_services(harness, vars, home_path, &hermes_profiles, pids);
     let outside_writes = outside_writes_for(harness, platform);
 
@@ -513,43 +595,71 @@ pub fn probe_env_for_home(harness: &str, home_path: Option<&Path>) -> Vec<(Strin
     }
 }
 
-/// Compute recursive file size in bytes without following symlinks or junctions.
+#[cfg(windows)]
+fn is_link(ft: &std::fs::FileType) -> bool {
+    use std::os::windows::fs::FileTypeExt;
+    ft.is_symlink() || ft.is_symlink_dir() || ft.is_symlink_file()
+}
+
+#[cfg(not(windows))]
+fn is_link(ft: &std::fs::FileType) -> bool {
+    ft.is_symlink()
+}
+
+/// Compute recursive file size in bytes without following symlinks or junctions, stopping early if
+/// `budget` elapses. Returns `(bytes_counted, truncated)`.
 #[must_use]
-pub fn dir_size_bytes(path: &Path) -> u64 {
+pub fn dir_size_bytes_bounded(path: &Path, budget: Option<Duration>) -> (u64, bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
-        return 0;
+        return (0, false);
     };
-    if meta.file_type().is_symlink() {
-        return 0;
+    if is_link(&meta.file_type()) {
+        return (0, false);
     }
     if meta.is_file() {
-        return meta.len();
+        return (meta.len(), false);
     }
     if !meta.is_dir() {
-        return 0;
+        return (0, false);
     }
+    let deadline = budget.and_then(|d| Instant::now().checked_add(d));
     let mut total = 0u64;
+    let mut entries_seen = 0u32;
     let mut stack = vec![path.to_path_buf()];
     while let Some(dir) = stack.pop() {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            return (total, true);
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
-            let entry_path = entry.path();
-            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+            entries_seen = entries_seen.wrapping_add(1);
+            if entries_seen & 0xff == 0 && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                return (total, true);
+            }
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if entry_meta.file_type().is_symlink() {
+            if is_link(&ft) {
                 continue;
             }
-            if entry_meta.is_dir() {
-                stack.push(entry_path);
-            } else if entry_meta.is_file() {
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file()
+                && let Ok(entry_meta) = entry.metadata()
+            {
                 total = total.saturating_add(entry_meta.len());
             }
         }
     }
-    total
+    (total, false)
+}
+
+/// Compute recursive file size in bytes without following symlinks or junctions.
+#[must_use]
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    dir_size_bytes_bounded(path, None).0
 }
 
 fn file_size_bytes(path: &Path) -> u64 {
@@ -613,7 +723,12 @@ fn detect_login(
     }
 }
 
-fn collect_home_parts(harness: &str, home: &Path, is_default_home: bool) -> Vec<HomePart> {
+fn collect_home_parts(
+    harness: &str,
+    home: &Path,
+    is_default_home: bool,
+    size_budget: Option<Duration>,
+) -> Vec<HomePart> {
     let specs: &[(&str, &str, bool, bool)] = match harness {
         "claude_code" => &[
             (".credentials.json", "login", false, true),
@@ -709,18 +824,25 @@ fn collect_home_parts(harness: &str, home: &Path, is_default_home: bool) -> Vec<
             verified: true,
             exists: sidecar.exists(),
             size_bytes: file_size_bytes(&sidecar),
+            size_approximate: false,
         });
     }
     for (rel, kind, disposable, verified) in specs {
         let full = home.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         let exists = full.exists();
+        let (size_bytes, size_approximate) = if exists {
+            dir_size_bytes_bounded(&full, size_budget)
+        } else {
+            (0, false)
+        };
         out.push(HomePart {
             path: full.to_string_lossy().into_owned(),
             kind: (*kind).to_string(),
             disposable: *disposable,
             verified: *verified,
             exists,
-            size_bytes: if exists { dir_size_bytes(&full) } else { 0 },
+            size_bytes,
+            size_approximate,
         });
     }
     out
@@ -796,6 +918,7 @@ fn detect_co_tenants(
     vars: &catalog::Vars,
     home_path: Option<&Path>,
     hermes_profiles: &[String],
+    size_budget: Option<Duration>,
 ) -> Vec<CoTenant> {
     let mut out = Vec::new();
     match harness {
@@ -849,7 +972,7 @@ fn detect_co_tenants(
             let size = desktop_profile
                 .as_deref()
                 .filter(|p| p.exists())
-                .map(dir_size_bytes);
+                .map(|p| dir_size_bytes_bounded(p, size_budget).0);
             out.push(CoTenant {
                 name: "DeepSeek Harness Desktop app".to_string(),
                 present,
@@ -876,13 +999,16 @@ fn detect_co_tenants(
                 size_bytes: ide_dir
                     .as_deref()
                     .filter(|p| p.exists())
-                    .map(dir_size_bytes),
+                    .map(|p| dir_size_bytes_bounded(p, size_budget).0),
             });
         }
         "hermes" => {
             for profile in hermes_profiles {
                 let dir = home_path.map(|h| h.join("profiles").join(profile));
-                let size = dir.as_deref().filter(|p| p.exists()).map(dir_size_bytes);
+                let size = dir
+                    .as_deref()
+                    .filter(|p| p.exists())
+                    .map(|p| dir_size_bytes_bounded(p, size_budget).0);
                 out.push(CoTenant {
                     name: format!("Hermes profile '{profile}'"),
                     present: true,
@@ -1136,7 +1262,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
-        run_with_timeout_output(cmd, Duration::from_secs(3))
+        run_with_timeout_output(cmd, Duration::from_secs(5))
             .ok()
             .is_some_and(|out| out.success && parse_tasklist_csv_pids(&out.stdout).contains(&pid))
     }
@@ -1152,7 +1278,7 @@ fn capture_windows_pids() -> Option<HashSet<u32>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .creation_flags(CREATE_NO_WINDOW);
-    run_with_timeout_output(cmd, Duration::from_secs(3))
+    run_with_timeout_output(cmd, Duration::from_secs(8))
         .ok()
         .filter(|out| out.success)
         .map(|out| parse_tasklist_csv_pids(&out.stdout))
@@ -1676,5 +1802,55 @@ mod tests {
         std::fs::write(&win_bin, b"win").unwrap();
         assert!(has_vscode_claude_extension(&dir.0, "windows"));
         assert!(!has_vscode_claude_extension(&dir.0, "linux"));
+    }
+
+    #[test]
+    fn dir_size_bytes_bounded_counts_files_and_marks_expired_budget_approximate() {
+        let dir = TempDir::new("bounded-size");
+        std::fs::create_dir_all(dir.0.join("nested")).unwrap();
+        std::fs::write(dir.0.join("a.bin"), b"12345").unwrap();
+        std::fs::write(dir.0.join("nested").join("b.bin"), b"67890").unwrap();
+
+        let (exact, approx) = dir_size_bytes_bounded(&dir.0, None);
+        assert_eq!(exact, 10);
+        assert!(!approx);
+
+        let (_, expired) = dir_size_bytes_bounded(&dir.0, Some(Duration::ZERO));
+        assert!(expired);
+
+        let summary = summarize_home_with_budget(
+            "codex",
+            "linux",
+            Some(&dir.0),
+            "default".to_string(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            Some(Some(Duration::ZERO)),
+        );
+        assert!(summary.size_approximate);
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(
+            serialized.contains("\"size_approximate\":true"),
+            "{serialized}"
+        );
+
+        let exact_summary = summarize_home_with_budget(
+            "codex",
+            "linux",
+            Some(&dir.0),
+            "default".to_string(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            Some(None),
+        );
+        assert!(!exact_summary.size_approximate);
+        assert_eq!(exact_summary.size_bytes, 10);
+        let exact_json = serde_json::to_string(&exact_summary).unwrap();
+        assert!(
+            !exact_json.contains("size_approximate"),
+            "exact size must omit size_approximate: {exact_json}"
+        );
     }
 }

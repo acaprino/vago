@@ -37,6 +37,8 @@ pub struct FinderContext {
     pub vago_data_dir: Option<PathBuf>,
     pub probe_versions: bool,
     pub version_timeout: Duration,
+    /// Optional per-directory time budget for recursive size walks (`None` = unbounded).
+    pub size_budget: Option<Duration>,
 }
 
 impl FinderContext {
@@ -61,7 +63,33 @@ impl FinderContext {
             portables_path,
             vago_data_dir,
             probe_versions: true,
-            version_timeout: Duration::from_secs(8),
+            version_timeout: Duration::from_secs(15),
+            size_budget: Some(Duration::from_millis(1500)),
+        }
+    }
+
+    /// Lightweight host context for `vago scan`, skipping `reg.exe` / login-shell and process-list
+    /// captures that folder scanning does not read.
+    #[must_use]
+    pub fn for_scan() -> Self {
+        let platform = catalog::platform().to_string();
+        let vars = catalog::Vars::from_env();
+        let portables_path = marker::default_portables_path(&platform, &vars);
+        let vago_data_dir = portables_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        Self {
+            platform,
+            vars,
+            path_env: None,
+            env: EnvSnapshot::default(),
+            pids: PidTable::from_pids([]),
+            portables_path,
+            vago_data_dir,
+            probe_versions: false,
+            version_timeout: Duration::from_secs(15),
+            size_budget: Some(Duration::from_millis(1500)),
         }
     }
 }
@@ -183,7 +211,7 @@ pub struct ScannedPortable {
 #[derive(Clone, Copy)]
 struct DiscoveryOptions {
     probe_versions: bool,
-    measure_sizes: bool,
+    size_budget: Option<Option<Duration>>,
     check_running: bool,
 }
 
@@ -195,7 +223,7 @@ pub fn find_installations(ctx: &FinderContext, harness_filter: Option<&str>) -> 
         harness_filter,
         DiscoveryOptions {
             probe_versions: ctx.probe_versions,
-            measure_sizes: true,
+            size_budget: Some(ctx.size_budget),
             check_running: true,
         },
     )
@@ -206,18 +234,53 @@ fn find_installations_with(
     harness_filter: Option<&str>,
     opts: DiscoveryOptions,
 ) -> InstallationList {
-    let mut installations = Vec::new();
-    let mut warnings = Vec::new();
     let harnesses: Vec<&catalog::Entry> = match harness_filter {
         Some(id) => catalog::entry(id).into_iter().collect(),
         None => catalog::catalog().harnesses.iter().collect(),
     };
 
-    for entry in &harnesses {
-        find_system_copies(ctx, entry, opts, &mut installations);
-    }
+    let (installations, warnings) = if harnesses.len() > 1 {
+        std::thread::scope(|scope| {
+            let system_handles: Vec<_> = harnesses
+                .iter()
+                .copied()
+                .map(|entry| {
+                    scope.spawn(move || {
+                        let mut recs = Vec::new();
+                        find_system_copies(ctx, entry, opts, &mut recs);
+                        recs
+                    })
+                })
+                .collect();
+            let portable_handle = scope.spawn(|| {
+                let mut recs = Vec::new();
+                let mut warns = Vec::new();
+                find_portable_copies(ctx, harness_filter, opts, &mut recs, &mut warns);
+                (recs, warns)
+            });
 
-    find_portable_copies(ctx, harness_filter, opts, &mut installations, &mut warnings);
+            let mut all = Vec::new();
+            for handle in system_handles {
+                if let Ok(recs) = handle.join() {
+                    all.extend(recs);
+                }
+            }
+            let mut all_warnings = Vec::new();
+            if let Ok((portable_recs, portable_warns)) = portable_handle.join() {
+                all.extend(portable_recs);
+                all_warnings.extend(portable_warns);
+            }
+            (all, all_warnings)
+        })
+    } else {
+        let mut all = Vec::new();
+        let mut all_warnings = Vec::new();
+        for entry in &harnesses {
+            find_system_copies(ctx, entry, opts, &mut all);
+        }
+        find_portable_copies(ctx, harness_filter, opts, &mut all, &mut all_warnings);
+        (all, all_warnings)
+    };
 
     InstallationList {
         schema: INSTALLATIONS_SCHEMA.to_string(),
@@ -239,7 +302,7 @@ pub fn describe_target(
         None,
         DiscoveryOptions {
             probe_versions: false,
-            measure_sizes: false,
+            size_budget: None,
             check_running: false,
         },
     );
@@ -247,8 +310,13 @@ pub fn describe_target(
 
     let mut versions_kept = Vec::new();
     if record.kind == "system" {
-        record.home =
-            home::resolve_system_home(&record.harness, &ctx.platform, &ctx.vars, &ctx.env);
+        record.home = home::resolve_system_home_with_budget(
+            &record.harness,
+            &ctx.platform,
+            &ctx.vars,
+            &ctx.env,
+            Some(ctx.size_budget),
+        );
         let home_path = record.home.path.as_deref().map(Path::new);
         let running = home::has_running_service(&record.harness, &ctx.vars, home_path, &ctx.pids);
         if let Some(exe_ref) = &record.executable {
@@ -280,7 +348,7 @@ pub fn describe_target(
             copy,
             DiscoveryOptions {
                 probe_versions: ctx.probe_versions,
-                measure_sizes: true,
+                size_budget: Some(ctx.size_budget),
                 check_running: true,
             },
         );
@@ -288,7 +356,7 @@ pub fn describe_target(
 
     let home_path = record.home.path.as_deref().map(Path::new);
     let is_default_home = record.kind == "system" && record.home.source == "default";
-    let inspection = home::inspect_home_with_pids(
+    let inspection = home::inspect_home_with_budget(
         &record.harness,
         &ctx.platform,
         &ctx.vars,
@@ -296,6 +364,7 @@ pub fn describe_target(
         home_path,
         is_default_home,
         &ctx.pids,
+        ctx.size_budget,
     );
 
     let moved_recovery = if record.moved {
@@ -389,12 +458,12 @@ fn find_system_copies(
     opts: DiscoveryOptions,
     out: &mut Vec<InstallationRecord>,
 ) {
-    let resolved_home = home::resolve_system_home_options(
+    let resolved_home = home::resolve_system_home_with_budget(
         &entry.id,
         &ctx.platform,
         &ctx.vars,
         &ctx.env,
-        opts.measure_sizes,
+        opts.size_budget,
     );
     let resolved_config =
         home::resolve_system_config(&entry.id, &ctx.platform, &ctx.vars, &ctx.env);
@@ -482,32 +551,64 @@ fn find_system_copies(
         });
     }
 
-    let mut first_on_path_seen = false;
+    let methods: Vec<String> = system_copies
+        .iter()
+        .map(|(path, _, bundled, _)| {
+            if *bundled {
+                "bundled".to_string()
+            } else {
+                detect_method(&entry.id, path, &ctx.platform, &ctx.vars, home_path)
+            }
+        })
+        .collect();
+
     let mut method_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    for method in &methods {
+        *method_counts.entry(method.clone()).or_insert(0) += 1;
+    }
+
+    let probed: Vec<(Option<String>, bool)> = if opts.probe_versions && system_copies.len() > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = system_copies
+                .iter()
+                .zip(methods.iter())
+                .map(|((path, _, _, _), method)| {
+                    scope.spawn(move || probe_copy_version(ctx, &entry.id, path, home_path, method))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap_or((None, true)))
+                .collect()
+        })
+    } else {
+        system_copies
+            .iter()
+            .zip(methods.iter())
+            .map(|((path, _, _, _), method)| {
+                if opts.probe_versions {
+                    probe_copy_version(ctx, &entry.id, path, home_path, method)
+                } else if matches!(method.as_str(), "npm" | "npm_local" | "npm_v1") {
+                    (exe::package_info(path).map(|info| info.version), false)
+                } else {
+                    (None, false)
+                }
+            })
+            .collect()
+    };
+
+    let mut first_on_path_seen = false;
     let mut built = Vec::with_capacity(system_copies.len());
 
-    for (path, is_on_path, bundled, shadowed_by_windows_apps) in system_copies {
-        let method = if bundled {
-            "bundled".to_string()
-        } else {
-            detect_method(&entry.id, &path, &ctx.platform, &ctx.vars, home_path)
-        };
-        *method_counts.entry(method.clone()).or_insert(0) += 1;
-
+    for (((path, is_on_path, bundled, shadowed_by_windows_apps), method), (version, broken)) in
+        system_copies.into_iter().zip(methods).zip(probed)
+    {
         let active = !bundled && !shadowed_by_windows_apps && is_on_path && !first_on_path_seen;
         if active {
             first_on_path_seen = true;
         }
         let shadowed = !bundled && (shadowed_by_windows_apps || (first_on_path_seen && !active));
-
-        let (version, broken) = if opts.probe_versions {
-            probe_copy_version(ctx, &entry.id, &path, home_path, &method)
-        } else if matches!(method.as_str(), "npm" | "npm_local" | "npm_v1") {
-            (exe::package_info(&path).map(|info| info.version), false)
-        } else {
-            (None, false)
-        };
 
         let status = if broken {
             "broken"
@@ -641,6 +742,7 @@ fn find_portable_copies(
                         unreadable_sources: vec![err_text.clone()],
                         exists: false,
                         size_bytes: 0,
+                        size_approximate: false,
                         login_present: false,
                         login_note: None,
                     },
@@ -692,6 +794,7 @@ fn find_portable_copies(
                         unreadable_sources: Vec::new(),
                         exists: false,
                         size_bytes: 0,
+                        size_approximate: false,
                         login_present: false,
                         login_note: None,
                     },
@@ -718,7 +821,7 @@ fn record_from_portable(
 ) -> InstallationRecord {
     let display =
         catalog::entry(&copy.harness).map_or_else(|| copy.harness.clone(), |e| e.display.clone());
-    let home = home::summarize_home_options(
+    let home = home::summarize_home_with_budget(
         &copy.harness,
         &ctx.platform,
         Some(&copy.home),
@@ -730,7 +833,7 @@ fn record_from_portable(
         Vec::new(),
         Vec::new(),
         &copy.login_paths,
-        opts.measure_sizes,
+        opts.size_budget,
     );
     let config = copy.config.as_ref().map(|path| ResolvedConfig {
         path: Some(path.to_string_lossy().into_owned()),
@@ -1191,6 +1294,7 @@ mod tests {
             vago_data_dir: Some(root.join("vago-data")),
             probe_versions: false,
             version_timeout: Duration::from_secs(2),
+            size_budget: None,
         }
     }
 
@@ -1574,5 +1678,23 @@ mod tests {
 
         let err = describe_target(&ctx, "work").unwrap_err();
         assert!(err.contains("ambiguous"), "{err}");
+    }
+
+    #[test]
+    fn parallel_list_preserves_catalog_order_and_propagates_size_budget() {
+        let dir = TempDir::new("parallel-order");
+        std::fs::create_dir_all(dir.0.join(".claude")).unwrap();
+        std::fs::write(dir.0.join(".claude").join("data.bin"), b"abcdef").unwrap();
+
+        let mut ctx = empty_ctx(&dir.0, "linux");
+        ctx.size_budget = Some(Duration::ZERO);
+        let list = find_installations(&ctx, None);
+        let ids: Vec<&str> = list
+            .installations
+            .iter()
+            .map(|r| r.harness.as_str())
+            .collect();
+        assert_eq!(ids, catalog::HARNESS_IDS);
+        assert!(list.installations[0].home.size_approximate);
     }
 }

@@ -10,6 +10,7 @@ import {
   applyStartupSuccess,
   findRecord,
   formatBytes,
+  formatSize,
   groupInstallations,
   hasUpdateAvailable,
   initialState,
@@ -232,6 +233,9 @@ test('formatBytes and nearestZoomValue format values predictably', () => {
   assert.equal(formatBytes(1536), '1.5 KB');
   assert.equal(formatBytes(2 * 1024 * 1024), '2.0 MB');
   assert.equal(formatBytes(3 * 1024 * 1024 * 1024), '3.0 GB');
+  assert.equal(formatSize(1536), '1.5 KB');
+  assert.equal(formatSize(1536, false), '1.5 KB');
+  assert.equal(formatSize(1536, true), '≥ 1.5 KB');
 
   assert.equal(nearestZoomValue(1.0), '1');
   assert.equal(nearestZoomValue(1.19), '1.2');

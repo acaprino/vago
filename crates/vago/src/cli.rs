@@ -1,10 +1,10 @@
 use crate::http;
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use vago_core::catalog;
 use vago_core::finder::{
     self, FinderContext, InstallationDescription, InstallationList, ScanReport,
@@ -201,6 +201,8 @@ fn cmd_describe<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError
 }
 
 fn cmd_scan<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
+    let ctx = FinderContext::for_scan();
+    let home = ctx.vars.home.as_deref();
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut json = false;
     let mut end_of_options = false;
@@ -221,7 +223,7 @@ fn cmd_scan<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
                 )));
             }
         }
-        folders.push(PathBuf::from(raw));
+        folders.push(expand_tilde(raw, home));
     }
 
     if folders.is_empty() {
@@ -238,7 +240,6 @@ fn cmd_scan<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
         }
     }
 
-    let ctx = FinderContext::from_host();
     let report = finder::scan_and_register(&ctx, &folders).map_err(CliError::Failed)?;
 
     if json {
@@ -475,7 +476,7 @@ fn format_describe_text(desc: &InstallationDescription) -> String {
             "\nHome:\n  path:     {}\n  source:   {}\n  size:     {}\n  login:    {}{}\n",
             rec.home.path.as_deref().unwrap_or("-"),
             rec.home.source,
-            format_bytes(rec.home.size_bytes),
+            format_size(rec.home.size_bytes, rec.home.size_approximate),
             if rec.home.login_present {
                 "present"
             } else {
@@ -522,7 +523,7 @@ fn format_describe_text(desc: &InstallationDescription) -> String {
                 format_args!(
                     "  {:<12} {:>10}  {}{}\n",
                     part.kind,
-                    format_bytes(part.size_bytes),
+                    format_size(part.size_bytes, part.size_approximate),
                     part.path,
                     disp
                 ),
@@ -627,6 +628,31 @@ fn format_versions_text(report: &VersionsReport) -> String {
     out
 }
 
+fn expand_tilde(raw: &OsStr, home: Option<&Path>) -> PathBuf {
+    let (Some(home), Some(text)) = (home, raw.to_str()) else {
+        return PathBuf::from(raw);
+    };
+    if text == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\")) {
+        let mut out = home.to_path_buf();
+        for segment in rest.split(['/', '\\']).filter(|seg| !seg.is_empty()) {
+            out.push(segment);
+        }
+        return out;
+    }
+    PathBuf::from(raw)
+}
+
+fn format_size(bytes: u64, approximate: bool) -> String {
+    if approximate {
+        format!(">= {}", format_bytes(bytes))
+    } else {
+        format_bytes(bytes)
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -722,5 +748,30 @@ mod tests {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.0 MB");
+        assert_eq!(format_size(1536, false), "1.5 KB");
+        assert_eq!(format_size(1536, true), ">= 1.5 KB");
+    }
+
+    #[test]
+    fn expand_tilde_resolves_home_prefix_without_altering_other_paths() {
+        let home = Path::new("/users/alice");
+        assert_eq!(expand_tilde(OsStr::new("~"), Some(home)), home);
+        assert_eq!(expand_tilde(OsStr::new("~/"), Some(home)), home);
+        assert_eq!(
+            expand_tilde(OsStr::new("~/portables/work"), Some(home)),
+            home.join("portables").join("work")
+        );
+        assert_eq!(
+            expand_tilde(OsStr::new("~\\portables\\work"), Some(home)),
+            home.join("portables").join("work")
+        );
+        assert_eq!(
+            expand_tilde(OsStr::new("~bob/portables"), Some(home)),
+            PathBuf::from("~bob/portables")
+        );
+        assert_eq!(
+            expand_tilde(OsStr::new("~/portables"), None),
+            PathBuf::from("~/portables")
+        );
     }
 }

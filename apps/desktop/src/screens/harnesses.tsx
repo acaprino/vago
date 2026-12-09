@@ -18,7 +18,7 @@ import {
 } from '@acaprino/sigrid/primitives';
 import { HARNESS_CATALOG } from '../catalog.ts';
 import {
-  formatBytes,
+  formatSize,
   groupInstallations,
   hasUpdateAvailable,
   isInstalled,
@@ -164,7 +164,7 @@ function HarnessCard({
                 title={rowTitle(record)}
                 description={location}
                 facts={rowFacts(record)}
-                meta={record.home.exists ? formatBytes(record.home.size_bytes) : undefined}
+                meta={record.home.exists ? formatSize(record.home.size_bytes, record.home.size_approximate) : undefined}
                 end={
                   badge.tone
                     ? <Badge tone={badge.tone}>{badge.label}</Badge>

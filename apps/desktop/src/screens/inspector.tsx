@@ -13,7 +13,7 @@ import {
   TextList,
 } from '@acaprino/sigrid/primitives';
 import {
-  formatBytes,
+  formatSize,
   mergeInspectorRecord,
   shortPartName,
   type LoadStatus,
@@ -47,7 +47,7 @@ function HomeDetailsSection({
   const homeItems: (DescriptionItem | null)[] = [
     { name: 'Path', value: active.home.path ?? '—', code: Boolean(active.home.path) },
     { name: 'Source', value: active.home.source, code: true },
-    { name: 'Size', value: active.home.exists ? formatBytes(active.home.size_bytes) : 'Not created yet' },
+    { name: 'Size', value: active.home.exists ? formatSize(active.home.size_bytes, active.home.size_approximate) : 'Not created yet' },
     {
       name: 'Login',
       value: active.home.login_note
@@ -89,7 +89,7 @@ function HomeDetailsSection({
           values="end"
           items={existingParts.map((part) => ({
             name: shortPartName(part.path, active.home.path),
-            value: formatBytes(part.size_bytes),
+            value: formatSize(part.size_bytes, part.size_approximate),
             note: part.disposable && part.verified ? 'disposable' : part.kind,
           }))}
         />

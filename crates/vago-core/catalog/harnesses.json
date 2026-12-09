@@ -134,8 +134,7 @@
         "locations": {
           "windows": [
             "{home}/.pi/agent/bin/pi.cmd",
-            "{app_data}/npm/pi.cmd",
-            "{app_data}/npm/pi"
+            "{app_data}/npm/pi.cmd"
           ],
           "macos": ["{home}/.pi/agent/bin/pi"],
           "linux": ["{home}/.pi/agent/bin/pi"]

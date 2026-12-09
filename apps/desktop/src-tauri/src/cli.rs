@@ -20,10 +20,10 @@ pub const VARIABLE: &str = "VAGO_CLI";
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum wait for a local read-only CLI command (`list`, `describe`, `scan`).
-pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Maximum wait for a CLI command that checks remote version feeds (`list --check-updates`).
-pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(35);
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Maximum bytes retained from CLI stdout before refusing runaway output (8 MiB).
 const MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;

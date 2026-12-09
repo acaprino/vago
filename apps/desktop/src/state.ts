@@ -379,6 +379,11 @@ export function formatBytes(bytes: number): string {
   return `${Math.round(bytes)} B`;
 }
 
+export function formatSize(bytes: number, approximate = false): string {
+  const formatted = formatBytes(bytes);
+  return approximate ? `≥ ${formatted}` : formatted;
+}
+
 export const ZOOM_OPTIONS: { value: string; label: string }[] = [
   { value: '0.8', label: '80%' },
   { value: '0.9', label: '90%' },
