@@ -88,7 +88,7 @@ export function findHarness(
   return catalog.find((entry) => entry.id === id) ?? null;
 }
 
-export const ZOOM_OPTIONS: readonly { readonly value: string; readonly label: string }[] = [
+export const ZOOM_OPTIONS: { value: string; label: string }[] = [
   { value: '0.8', label: '80%' },
   { value: '0.9', label: '90%' },
   { value: '1', label: '100%' },

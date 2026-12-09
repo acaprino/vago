@@ -247,57 +247,45 @@ fn parse_identity(stdout: &str, program: &Path) -> CmdResult<CliIdentity> {
 mod tests {
     use super::*;
 
-    fn fake_cli(mode: &str, timeout: Duration) -> Cli {
-        let mode = mode.to_string();
-        Cli::with_launcher(
-            move || {
-                Ok(Launcher {
-                    program: std::env::current_exe().unwrap(),
-                    args: [
-                        "cli::tests::fake_vago_helper",
-                        "--exact",
-                        "--quiet",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ]
-                    .map(OsString::from)
-                    .to_vec(),
-                    env: vec![("VAGO_FAKE_CLI".into(), mode.clone().into())],
-                })
-            },
-            timeout,
-        )
+    #[cfg(not(windows))]
+    fn fake_launcher(mode: &str) -> Launcher {
+        let script = match mode {
+            "ok" => r#"printf '%s\n' '{"name":"vago","version":"0.1.0","target":"other"}'"#,
+            "wrong_name" => {
+                r#"printf '%s\n' '{"name":"mukade","version":"0.1.0","target":"other"}'"#
+            }
+            "bad_json" => "printf 'not-json\\n'",
+            "fail" => "printf 'simulated refusal\\n' >&2; exit 2",
+            "hang" => "exec sleep 5",
+            _ => "exit 1",
+        };
+        Launcher {
+            program: PathBuf::from("sh"),
+            args: vec![OsString::from("-c"), OsString::from(script)],
+            env: Vec::new(),
+        }
     }
 
-    /// Stand-in helper invoked by the unit tests above via `current_exe()`.
-    #[test]
-    fn fake_vago_helper() {
-        let Ok(mode) = std::env::var("VAGO_FAKE_CLI") else {
-            return;
+    #[cfg(windows)]
+    fn fake_launcher(mode: &str) -> Launcher {
+        let script = match mode {
+            "ok" => r#"echo {"name":"vago","version":"0.1.0","target":"other"}"#,
+            "wrong_name" => r#"echo {"name":"mukade","version":"0.1.0","target":"other"}"#,
+            "bad_json" => "echo not-json",
+            "fail" => "echo simulated refusal 1>&2 & exit /b 2",
+            "hang" => "ping -n 6 127.0.0.1 >nul",
+            _ => "exit /b 1",
         };
-        match mode.as_str() {
-            "ok" => {
-                println!(r#"{{"name":"vago","version":"0.1.0","target":"other"}}"#);
-                std::process::exit(0);
-            }
-            "wrong_name" => {
-                println!(r#"{{"name":"mukade","version":"0.1.0","target":"other"}}"#);
-                std::process::exit(0);
-            }
-            "bad_json" => {
-                println!("not-json");
-                std::process::exit(0);
-            }
-            "fail" => {
-                eprintln!("simulated refusal");
-                std::process::exit(2);
-            }
-            "hang" => {
-                std::thread::sleep(Duration::from_secs(5));
-                std::process::exit(0);
-            }
-            _ => std::process::exit(1),
+        Launcher {
+            program: PathBuf::from("cmd"),
+            args: vec![OsString::from("/C"), OsString::from(script)],
+            env: Vec::new(),
         }
+    }
+
+    fn fake_cli(mode: &str, timeout: Duration) -> Cli {
+        let mode = mode.to_string();
+        Cli::with_launcher(move || Ok(fake_launcher(&mode)), timeout)
     }
 
     #[test]
