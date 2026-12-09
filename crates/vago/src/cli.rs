@@ -1,4 +1,5 @@
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 
@@ -13,8 +14,9 @@ Usage:
 
 /// Errors produced while parsing or running a CLI command.
 #[derive(Debug)]
-pub enum CliError {
+pub(crate) enum CliError {
     MissingCommand,
+    InvalidUtf8,
     UnexpectedArguments(&'static str),
     UnknownCommand(String),
     Io(io::Error),
@@ -24,6 +26,7 @@ impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingCommand => f.write_str(USAGE.trim_end()),
+            Self::InvalidUtf8 => f.write_str("command is not valid UTF-8"),
             Self::UnexpectedArguments(flag) => write!(f, "{flag} takes no arguments"),
             Self::UnknownCommand(command) => write!(f, "unknown command: {command}"),
             Self::Io(err) => err.fmt(f),
@@ -35,51 +38,49 @@ impl Error for CliError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
-            Self::MissingCommand | Self::UnexpectedArguments(_) | Self::UnknownCommand(_) => None,
+            Self::MissingCommand
+            | Self::InvalidUtf8
+            | Self::UnexpectedArguments(_)
+            | Self::UnknownCommand(_) => None,
         }
     }
 }
 
-impl From<io::Error> for CliError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
-    }
-}
-
 /// Run the Vago command line against `args` (excluding argv[0]), writing output to `out`.
-pub fn run<W: Write>(args: &[String], out: &mut W) -> Result<(), CliError> {
-    let Some((command, rest)) = args.split_first() else {
+pub(crate) fn run<W: Write>(args: &[OsString], out: &mut W) -> Result<(), CliError> {
+    let Some((raw_command, rest)) = args.split_first() else {
         return Err(CliError::MissingCommand);
     };
+    let Some(command) = raw_command.to_str() else {
+        return Err(CliError::InvalidUtf8);
+    };
 
-    match command.as_str() {
+    match command {
         "--identity" => {
             if !rest.is_empty() {
                 return Err(CliError::UnexpectedArguments("--identity"));
             }
-            write_line(out, &vago_core::identity().to_json())
+            write_stdout(out, format_args!("{}\n", vago_core::identity().to_json()))
         }
         "-V" | "--version" => {
             if !rest.is_empty() {
                 return Err(CliError::UnexpectedArguments("--version"));
             }
-            write_line(out, &format!("{} {}", vago_core::NAME, vago_core::VERSION))
+            write_stdout(out, format_args!("{} {}\n", vago_core::NAME, vago_core::VERSION))
         }
-        "-h" | "--help" | "help" => write_text(out, USAGE),
+        "-h" | "--help" | "help" => {
+            if !rest.is_empty() {
+                return Err(CliError::UnexpectedArguments("--help"));
+            }
+            write_stdout(out, format_args!("{USAGE}"))
+        }
         other => Err(CliError::UnknownCommand(other.to_owned())),
     }
 }
 
-fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
-    match writeln!(out, "{line}") {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(err) => Err(CliError::Io(err)),
-    }
-}
-
-fn write_text<W: Write>(out: &mut W, text: &str) -> Result<(), CliError> {
-    match out.write_all(text.as_bytes()) {
+fn write_stdout<W: Write>(out: &mut W, args: fmt::Arguments<'_>) -> Result<(), CliError> {
+    let result = out.write_fmt(args).and_then(|()| out.flush());
+    match result {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
         Err(err) => Err(CliError::Io(err)),
@@ -90,22 +91,64 @@ fn write_text<W: Write>(out: &mut W, text: &str) -> Result<(), CliError> {
 mod tests {
     use super::*;
 
-    struct BrokenPipeWriter;
+    struct FailingWriter {
+        write_error: Option<io::ErrorKind>,
+        flush_error: Option<io::ErrorKind>,
+    }
 
-    impl Write for BrokenPipeWriter {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            match self.write_error {
+                Some(kind) => Err(io::Error::new(kind, "write failed")),
+                None => Ok(buf.len()),
+            }
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            match self.flush_error {
+                Some(kind) => Err(io::Error::new(kind, "flush failed")),
+                None => Ok(()),
+            }
         }
     }
 
     #[test]
-    fn broken_pipe_is_ignored_on_stdout() {
-        let args = vec!["--identity".to_owned()];
-        let mut out = BrokenPipeWriter;
-        assert!(run(&args, &mut out).is_ok());
+    fn broken_pipe_is_ignored_on_write_and_flush() {
+        let args = vec![OsString::from("--identity")];
+
+        let mut on_write = FailingWriter {
+            write_error: Some(io::ErrorKind::BrokenPipe),
+            flush_error: None,
+        };
+        assert!(run(&args, &mut on_write).is_ok());
+
+        let mut on_flush = FailingWriter {
+            write_error: None,
+            flush_error: Some(io::ErrorKind::BrokenPipe),
+        };
+        assert!(run(&args, &mut on_flush).is_ok());
+    }
+
+    #[test]
+    fn non_broken_pipe_io_error_is_propagated() {
+        let args = vec![OsString::from("--identity")];
+
+        let mut on_write = FailingWriter {
+            write_error: Some(io::ErrorKind::PermissionDenied),
+            flush_error: None,
+        };
+        assert!(matches!(
+            run(&args, &mut on_write),
+            Err(CliError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
+
+        let mut on_flush = FailingWriter {
+            write_error: None,
+            flush_error: Some(io::ErrorKind::PermissionDenied),
+        };
+        assert!(matches!(
+            run(&args, &mut on_flush),
+            Err(CliError::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
     }
 }
