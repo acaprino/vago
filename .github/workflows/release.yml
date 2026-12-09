@@ -1,0 +1,52 @@
+name: Release
+
+# The suite's release flow: plan says what this run is, the builds below run side by side, and publish makes one
+# release with the files of them all; nothing is published when one of them fails. This file lists this app's
+# builds; release-plan.yml, release-desktop.yml and release-publish.yml, beside it, are the same in every app.
+#   the pull request into main   plan is the check "version and changelog"; nothing is built
+#   the merge into main          the release <tagPrefix><version>, built with the release profile of Cargo.toml
+#   started by hand on develop   the pre-release dev-<commit>, built with a quick profile (gh workflow run
+#                                release.yml --ref develop, or "Run workflow" on GitHub); a push to develop builds
+#                                nothing
+# A build of this app's own (Android, a web page, a server) is one more job like desktop: it needs plan, has the same
+# if, hands its files over as an artifact named release-<what it built>, and is added to the needs of publish.
+# What is this app's own is in .github/release.json; how a version is raised and noted in CHANGELOG.md is in AGENTS.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # A build of develop started again replaces the one before; a release on main always finishes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  plan:
+    uses: ./.github/workflows/release-plan.yml
+
+  desktop:
+    needs: plan
+    if: needs.plan.outputs.mode != 'pull-request'
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      runner: ${{ needs.plan.outputs.runner }}
+    secrets: inherit
+
+  publish:
+    needs: [plan, desktop]
+    # Also when a build of this app that some runs skip was skipped; never when one failed.
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.mode != 'pull-request' }}
+    # The only job that writes.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release-publish.yml
+    with:
+      release: ${{ needs.plan.outputs.release }}

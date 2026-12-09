@@ -1,0 +1,7 @@
+[package]
+name = "vago-core"
+description = "Core harness catalog, executable finder, and marker types for Vago."
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+repository.workspace = true
