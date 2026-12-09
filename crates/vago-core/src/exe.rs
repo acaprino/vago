@@ -145,22 +145,51 @@ pub fn on_path_in(name: &str, path: &OsStr) -> Option<PathBuf> {
 /// caller-supplied `extensions`.
 #[must_use]
 pub fn on_path_with_extensions(name: &str, path: &OsStr, extensions: &[&str]) -> Option<PathBuf> {
+    on_path_all_with_extensions(name, path, extensions)
+        .into_iter()
+        .next()
+}
+
+/// Find every matching executable for `name` inside `path` in `PATH` order (`where.exe` /
+/// `which -a` semantics), using the host platform's executable extensions.
+#[must_use]
+pub fn on_path_all_in(name: &str, path: &OsStr) -> Vec<PathBuf> {
+    let owned = path_extensions_from_env(name);
+    let extensions: Vec<&str> = owned.iter().map(String::as_str).collect();
+    on_path_all_with_extensions(name, path, &extensions)
+}
+
+/// Deterministic variant of [`on_path_all_in`] that reads no process environment and tries only
+/// the caller-supplied `extensions`.
+#[must_use]
+pub fn on_path_all_with_extensions(name: &str, path: &OsStr, extensions: &[&str]) -> Vec<PathBuf> {
     if !is_safe_segment(name) || extensions.is_empty() {
-        return None;
+        return Vec::new();
     }
     let filenames: Vec<String> = extensions
         .iter()
         .map(|extension| format!("{name}{extension}"))
         .collect();
+    let mut found = Vec::new();
     for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
         for filename in &filenames {
             let candidate = dir.join(filename);
             if candidate.is_file() {
-                return Some(candidate);
+                found.push(candidate);
             }
         }
     }
-    None
+    found
+}
+
+/// Default executable extensions for `name` on `platform` without reading process environment.
+#[must_use]
+pub fn default_extensions_on(name: &str, platform: &str) -> &'static [&'static str] {
+    if platform == "windows" && Path::new(name).extension().is_none() {
+        DEFAULT_WINDOWS_PATHEXT
+    } else {
+        &[""]
+    }
 }
 
 fn path_extensions_from_env(name: &str) -> Vec<String> {
@@ -237,6 +266,33 @@ pub fn first_version(text: &str) -> Option<String> {
     })
 }
 
+/// Metadata read from an npm CLI package's `package.json` without spawning any subprocess.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInfo {
+    /// Package name (e.g. `"@anthropic-ai/claude-code"`), when declared.
+    pub name: Option<String>,
+    /// Package version string.
+    pub version: String,
+    /// Canonical directory holding `package.json`.
+    pub dir: PathBuf,
+}
+
+/// Read package name, version, and directory for an npm CLI executable without spawning a process.
+#[must_use]
+pub fn package_info(program: &Path) -> Option<PackageInfo> {
+    let dir = package_dir_of(program)?;
+    let raw = std::fs::read_to_string(dir.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    // Only CLI packages that declare a `bin` entry qualify.
+    manifest.get("bin")?;
+    let version = manifest.get("version")?.as_str()?.to_owned();
+    let name = manifest
+        .get("name")
+        .and_then(|value| value.as_str())
+        .map(str::to_owned);
+    Some(PackageInfo { name, version, dir })
+}
+
 /// Read the version of the npm package behind `program` from its `package.json`, without
 /// spawning any subprocess.
 ///
@@ -246,12 +302,7 @@ pub fn first_version(text: &str) -> Option<String> {
 /// resolved to their file path on disk.
 #[must_use]
 pub fn package_version(program: &Path) -> Option<String> {
-    let dir = package_dir_of(program)?;
-    let raw = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    // Only CLI packages that declare a `bin` entry qualify.
-    manifest.get("bin")?;
-    manifest.get("version")?.as_str().map(str::to_owned)
+    package_info(program).map(|info| info.version)
 }
 
 fn package_dir_of(program: &Path) -> Option<PathBuf> {
@@ -334,6 +385,17 @@ pub fn probe_version(program: &Path) -> Option<String> {
     probe_version_with_timeout(program, VERSION_TIMEOUT)
 }
 
+/// Result of probing `<program> --version` with an optional copy-specific environment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionProbe {
+    /// Parsed version token when the command exited cleanly and printed one.
+    pub version: Option<String>,
+    /// True when the executable exited cleanly (`status.success()`).
+    pub succeeded: bool,
+    /// True when output indicates an uninitialized npm placeholder (e.g. Claude Code on npm 12).
+    pub placeholder: bool,
+}
+
 /// Probe `program --version` with an explicit deadline, killing the child if it does not finish
 /// in time.
 ///
@@ -342,19 +404,38 @@ pub fn probe_version(program: &Path) -> Option<String> {
 /// deadline.
 #[must_use]
 pub fn probe_version_with_timeout(program: &Path, timeout: Duration) -> Option<String> {
+    probe_version_with_env(program, &[], timeout).version
+}
+
+/// Probe `program --version` with explicit environment variables (such as the copy's resolved
+/// home variables, so tools like OpenCode log into their own home) and a deadline.
+#[must_use]
+pub fn probe_version_with_env(
+    program: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+) -> VersionProbe {
     let mut command = Command::new(program);
     command
         .arg("--version")
+        .envs(env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Ok(cwd) = std::env::current_dir() {
         command.current_dir(cwd);
     }
     hide_console_window(&mut command);
 
-    let mut child = command.spawn().ok()?;
+    let Ok(mut child) = command.spawn() else {
+        return VersionProbe {
+            version: None,
+            succeeded: false,
+            placeholder: false,
+        };
+    };
     let stdout = child.stdout.take().map(drain_pipe);
+    let stderr = child.stderr.take().map(drain_pipe);
 
     let deadline = Instant::now().checked_add(timeout);
     let status = loop {
@@ -376,14 +457,46 @@ pub fn probe_version_with_timeout(program: &Path, timeout: Duration) -> Option<S
         }
     };
 
-    let status = status?;
-    if !status.success() {
-        return None;
-    }
-    let bytes = stdout
-        .map(|pipe| pipe.take(Instant::now() + DRAIN_AFTER_EXIT))
+    let drain_limit = Instant::now() + DRAIN_AFTER_EXIT;
+    let out_bytes = stdout
+        .map(|pipe| pipe.take(drain_limit))
         .unwrap_or_default();
-    first_version(&String::from_utf8_lossy(&bytes))
+    let err_bytes = stderr
+        .map(|pipe| pipe.take(drain_limit))
+        .unwrap_or_default();
+    let out_text = String::from_utf8_lossy(&out_bytes);
+    let err_text = String::from_utf8_lossy(&err_bytes);
+    let placeholder = is_placeholder_output(&out_text) || is_placeholder_output(&err_text);
+
+    let Some(status) = status else {
+        return VersionProbe {
+            version: None,
+            succeeded: false,
+            placeholder,
+        };
+    };
+    if !status.success() {
+        return VersionProbe {
+            version: None,
+            succeeded: false,
+            placeholder,
+        };
+    }
+    let version = if placeholder {
+        None
+    } else {
+        first_version(&out_text).or_else(|| first_version(&err_text))
+    };
+    VersionProbe {
+        version,
+        succeeded: !placeholder,
+        placeholder,
+    }
+}
+
+fn is_placeholder_output(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("native binary not installed")
 }
 
 #[cfg(windows)]

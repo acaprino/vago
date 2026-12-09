@@ -1,8 +1,12 @@
 //! Core library for Vago: program identity, embedded harness catalog, executable discovery,
-//! and in later phases the portable marker reader and internal path relocator.
+//! portable marker reader, multi-source home resolution, and installation finder.
 
 pub mod catalog;
 pub mod exe;
+pub mod finder;
+pub mod home;
+pub mod marker;
+pub mod versions;
 
 use std::fmt::Write as _;
 

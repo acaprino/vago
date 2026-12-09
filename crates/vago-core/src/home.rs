@@ -1,0 +1,1313 @@
+//! Multi-source home resolution, canonicalisation, and read-only home inspection.
+//!
+//! Inspection checks login presence by file existence only and never reads secret contents or
+//! prints credential environment variable values.
+
+use crate::catalog;
+use crate::marker::{canonicalize_clean, normalized_key};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Snapshot of process and persistent user environment variables used for home resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnvSnapshot {
+    /// Current process environment variables.
+    pub process: BTreeMap<String, String>,
+    /// Persistent user environment (`HKCU\Environment` on Windows, login shell on macOS/Linux).
+    pub persistent: BTreeMap<String, String>,
+    /// Non-fatal error if the persistent environment could not be read (e.g. login shell timeout).
+    pub persistent_error: Option<String>,
+}
+
+impl EnvSnapshot {
+    /// Capture process and persistent environment variables on the host OS.
+    #[must_use]
+    pub fn from_host(platform: &str) -> Self {
+        let process: BTreeMap<String, String> = std::env::vars().collect();
+        let (persistent, persistent_error) = read_persistent_env(platform);
+        Self {
+            process,
+            persistent,
+            persistent_error,
+        }
+    }
+
+    /// Look up `name` in `process` (case-insensitive on Windows).
+    #[must_use]
+    pub fn process_var(&self, name: &str, platform: &str) -> Option<&str> {
+        lookup_var(&self.process, name, platform)
+    }
+
+    /// Look up `name` in `persistent` (case-insensitive on Windows).
+    #[must_use]
+    pub fn persistent_var(&self, name: &str, platform: &str) -> Option<&str> {
+        lookup_var(&self.persistent, name, platform)
+    }
+}
+
+/// Another source that resolved a different home path than the winning source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeConflict {
+    pub source: String,
+    pub path: String,
+}
+
+/// Resolved home path with provenance, disagreements, size, and login presence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedHome {
+    pub path: Option<String>,
+    pub source: String,
+    pub conflicts: Vec<HomeConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreadable_sources: Vec<String>,
+    pub exists: bool,
+    pub size_bytes: u64,
+    pub login_present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_note: Option<String>,
+}
+
+/// Resolved plugin/configuration root (`config` block in `vago.installations/1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedConfig {
+    pub path: Option<String>,
+    pub source: String,
+    pub default: bool,
+}
+
+/// One known entry inside a harness home with its classification and size on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomePart {
+    pub path: String,
+    pub kind: String,
+    pub disposable: bool,
+    pub verified: bool,
+    pub exists: bool,
+    pub size_bytes: u64,
+}
+
+/// Another program sharing the same harness home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoTenant {
+    pub name: String,
+    pub present: bool,
+    pub impact: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
+/// Background service associated with a harness home.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_command: Option<String>,
+}
+
+/// Detailed read-only inspection of one installation's home (for `vago describe`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HomeInspection {
+    pub parts: Vec<HomePart>,
+    /// Names (never values) of environment variables set that outrank the copy's login.
+    pub credential_overrides: Vec<String>,
+    pub co_tenants: Vec<CoTenant>,
+    pub services: Vec<ServiceStatus>,
+    pub outside_writes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hermes_profiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hermes_active_profile: Option<String>,
+}
+
+/// Resolve a system harness's home folder across all sources the harness reads, reporting any
+/// disagreements after path canonicalisation.
+#[must_use]
+pub fn resolve_system_home(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+) -> ResolvedHome {
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    let mut unreadable_sources = Vec::new();
+
+    if let Some(err) = &env.persistent_error {
+        unreadable_sources.push(format!("persistent environment: {err}"));
+    }
+
+    if harness == "opencode" {
+        if let Some(xdg) = env.process_var("XDG_DATA_HOME", platform) {
+            candidates.push((
+                "environment".to_string(),
+                PathBuf::from(xdg).join("opencode"),
+            ));
+        }
+        if let Some(xdg) = env.persistent_var("XDG_DATA_HOME", platform) {
+            candidates.push((
+                "persistent_environment".to_string(),
+                PathBuf::from(xdg).join("opencode"),
+            ));
+        }
+    } else if let Some(var_name) = catalog::home_env(harness) {
+        if let Some(val) = env.process_var(var_name, platform) {
+            candidates.push(("environment".to_string(), PathBuf::from(val)));
+        }
+        if let Some(val) = env.persistent_var(var_name, platform) {
+            candidates.push(("persistent_environment".to_string(), PathBuf::from(val)));
+        }
+    }
+
+    let default_path = catalog::home_default_on(harness, platform, vars);
+
+    // Claude Code also reads `env.CLAUDE_CONFIG_DIR` from user settings.json.
+    if harness == "claude_code"
+        && let Some(default_dir) = &default_path
+    {
+        let settings_path = default_dir.join("settings.json");
+        if settings_path.is_file() {
+            match read_claude_settings_env(&settings_path, "CLAUDE_CONFIG_DIR") {
+                Ok(Some(val)) => {
+                    candidates.push(("user_settings".to_string(), PathBuf::from(val)));
+                }
+                Ok(None) => {}
+                Err(msg) => unreadable_sources.push(msg),
+            }
+        }
+    }
+
+    let (winning_source, winning_path, conflicts) =
+        if let Some((first_src, first_path)) = candidates.first() {
+            let first_canon = canonicalize_clean(first_path);
+            let first_key = normalized_key(&first_canon, platform);
+            let mut conflicts = Vec::new();
+            for (src, path) in candidates.iter().skip(1) {
+                let canon = canonicalize_clean(path);
+                if normalized_key(&canon, platform) != first_key {
+                    conflicts.push(HomeConflict {
+                        source: src.clone(),
+                        path: canon.to_string_lossy().into_owned(),
+                    });
+                }
+            }
+            (first_src.clone(), Some(first_canon), conflicts)
+        } else if let Some(default_dir) = default_path {
+            (
+                "default".to_string(),
+                Some(canonicalize_clean(&default_dir)),
+                Vec::new(),
+            )
+        } else {
+            ("unknown".to_string(), None, Vec::new())
+        };
+
+    summarize_home(
+        harness,
+        platform,
+        winning_path.as_deref(),
+        winning_source,
+        conflicts,
+        unreadable_sources,
+        &[],
+    )
+}
+
+/// Resolve the plugin/configuration folder (`config`) for a system harness.
+#[must_use]
+pub fn resolve_system_config(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+) -> Option<ResolvedConfig> {
+    if catalog::entry(harness)?.config.is_none() {
+        return None;
+    }
+    if harness == "opencode" {
+        if let Some(xdg) = env.process_var("XDG_CONFIG_HOME", platform) {
+            return Some(ResolvedConfig {
+                path: Some(
+                    canonicalize_clean(&PathBuf::from(xdg).join("opencode"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                source: "environment".to_string(),
+                default: false,
+            });
+        }
+        if let Some(xdg) = env.persistent_var("XDG_CONFIG_HOME", platform) {
+            return Some(ResolvedConfig {
+                path: Some(
+                    canonicalize_clean(&PathBuf::from(xdg).join("opencode"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                source: "persistent_environment".to_string(),
+                default: false,
+            });
+        }
+    } else if let Some(var_name) = catalog::config_env(harness) {
+        if let Some(val) = env.process_var(var_name, platform) {
+            return Some(ResolvedConfig {
+                path: Some(
+                    canonicalize_clean(Path::new(val))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                source: "environment".to_string(),
+                default: false,
+            });
+        }
+        if let Some(val) = env.persistent_var(var_name, platform) {
+            return Some(ResolvedConfig {
+                path: Some(
+                    canonicalize_clean(Path::new(val))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                source: "persistent_environment".to_string(),
+                default: false,
+            });
+        }
+    }
+    let default_path = catalog::config_default_on(harness, platform, vars)?;
+    Some(ResolvedConfig {
+        path: Some(
+            canonicalize_clean(&default_path)
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        source: "default".to_string(),
+        default: true,
+    })
+}
+
+/// Build a [`ResolvedHome`] for a known path (e.g. a portable copy or Mukade sandbox).
+#[must_use]
+pub fn summarize_home(
+    harness: &str,
+    platform: &str,
+    home_path: Option<&Path>,
+    source: String,
+    conflicts: Vec<HomeConflict>,
+    unreadable_sources: Vec<String>,
+    extra_login_paths: &[PathBuf],
+) -> ResolvedHome {
+    let exists = home_path.is_some_and(Path::exists);
+    let size_bytes = home_path.map_or(0, |path| {
+        let mut total = dir_size_bytes(path);
+        // Claude Code's default home spans ~/.claude/ and ~/.claude.json beside it.
+        if harness == "claude_code"
+            && source == "default"
+            && let Some(parent) = path.parent()
+        {
+            total = total.saturating_add(file_size_bytes(&parent.join(".claude.json")));
+        }
+        total
+    });
+    let (login_present, login_note) = detect_login(harness, platform, home_path, extra_login_paths);
+    ResolvedHome {
+        path: home_path.map(|p| p.to_string_lossy().into_owned()),
+        source,
+        conflicts,
+        unreadable_sources,
+        exists,
+        size_bytes,
+        login_present,
+        login_note,
+    }
+}
+
+/// Inspect a resolved home directory for `vago describe`: parts with sizes, credential-override
+/// environment variable names, co-tenants, services, and writes outside the home.
+#[must_use]
+pub fn inspect_home(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    env: &EnvSnapshot,
+    home_path: Option<&Path>,
+    is_default_home: bool,
+) -> HomeInspection {
+    let parts = home_path.map_or_else(Vec::new, |path| {
+        collect_home_parts(harness, path, is_default_home)
+    });
+    let credential_overrides = detect_credential_overrides(harness, platform, env);
+    let (hermes_profiles, hermes_active_profile) = if harness == "hermes" {
+        home_path.map_or_else(|| (Vec::new(), None), list_hermes_profiles)
+    } else {
+        (Vec::new(), None)
+    };
+    let co_tenants = detect_co_tenants(harness, platform, vars, home_path, &hermes_profiles);
+    let services = detect_services(harness, platform, vars, home_path, &hermes_profiles);
+    let outside_writes = outside_writes_for(harness, platform);
+
+    HomeInspection {
+        parts,
+        credential_overrides,
+        co_tenants,
+        services,
+        outside_writes,
+        hermes_profiles,
+        hermes_active_profile,
+    }
+}
+
+/// Environment variables to pass when running `<exe> --version` for a system copy so it writes
+/// any startup logs into its resolved home rather than an unrelated default.
+#[must_use]
+pub fn probe_env_for_home(harness: &str, home_path: Option<&Path>) -> Vec<(String, String)> {
+    let Some(home) = home_path else {
+        return Vec::new();
+    };
+    let home_str = home.to_string_lossy().into_owned();
+    if harness == "opencode" {
+        // OpenCode takes XDG_DATA_HOME = parent of `<data>/opencode`.
+        if let Some(parent) = home.parent() {
+            return vec![(
+                "XDG_DATA_HOME".to_string(),
+                parent.to_string_lossy().into_owned(),
+            )];
+        }
+        return Vec::new();
+    }
+    match catalog::home_env(harness) {
+        Some(var) => vec![(var.to_string(), home_str)],
+        None => Vec::new(),
+    }
+}
+
+/// Compute recursive file size in bytes without following symlinks or junctions.
+#[must_use]
+pub fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.filter_map(Result::ok) {
+            let entry_path = entry.path();
+            let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            if entry_meta.is_dir() {
+                stack.push(entry_path);
+            } else if entry_meta.is_file() {
+                total = total.saturating_add(entry_meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn file_size_bytes(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map_or(0, |meta| meta.len())
+}
+
+fn detect_login(
+    harness: &str,
+    platform: &str,
+    home_path: Option<&Path>,
+    extra_login_paths: &[PathBuf],
+) -> (bool, Option<String>) {
+    if extra_login_paths.iter().any(|path| path.is_file()) {
+        return (true, None);
+    }
+    let Some(home) = home_path else {
+        return (false, None);
+    };
+    match harness {
+        "claude_code" => {
+            let file_present = home.join(".credentials.json").is_file();
+            let note =
+                (platform == "macos").then(|| "macOS Keychain (not read by Vago)".to_string());
+            (file_present, note)
+        }
+        "codex" => {
+            let file_present = home.join("auth.json").is_file();
+            let note = (!file_present)
+                .then(|| "may also be stored in the OS credential store".to_string());
+            (file_present, note)
+        }
+        "opencode" => {
+            let v1 = home.join("auth.json").is_file();
+            let db = home.join("opencode.db").is_file();
+            let note = (!v1 && db).then(|| {
+                "OpenCode 2 stores credentials inside opencode.db (not opened by finder)"
+                    .to_string()
+            });
+            (v1, note)
+        }
+        "pi" => (
+            home.join("auth.json").is_file() || home.join("mcp-auth.json").is_file(),
+            None,
+        ),
+        "hermes" => (
+            home.join("auth.json").is_file() || home.join(".env").is_file(),
+            None,
+        ),
+        "deepseek_harness" => (
+            home.join(".credentials.yaml").is_file() || home.join(".env").is_file(),
+            None,
+        ),
+        "antigravity" => (
+            false,
+            Some("stored in the OS keyring, shared by every copy (not read by Vago)".to_string()),
+        ),
+        _ => (false, None),
+    }
+}
+
+fn collect_home_parts(harness: &str, home: &Path, is_default_home: bool) -> Vec<HomePart> {
+    let specs: &[(&str, &str, bool, bool)] = match harness {
+        "claude_code" => &[
+            (".credentials.json", "login", false, true),
+            ("settings.json", "config", false, true),
+            ("projects", "sessions", false, true),
+            ("plugins", "plugins", false, true),
+            ("local", "program", false, true),
+            ("debug", "log", true, true),
+            ("shell-snapshots", "cache", true, true),
+            ("child-logs", "log", true, true),
+            ("logs", "log", true, true),
+            ("image-cache", "cache", true, true),
+            ("plans", "history", true, true),
+            ("todos", "history", true, true),
+            ("backups", "history", true, true),
+            ("downloads", "history", true, true),
+        ],
+        "codex" => &[
+            ("auth.json", "login", false, true),
+            (".sandbox-secrets", "login", false, true),
+            ("config.toml", "config", false, true),
+            ("sessions", "sessions", false, true),
+            ("archived_sessions", "sessions", false, true),
+            ("sqlite/codex.db", "state", false, true),
+            ("packages/standalone", "program", false, true),
+            ("packages/app-server-daemon", "program", false, false),
+            ("plugins", "plugins", false, true),
+            ("log", "log", true, true),
+            (".sandbox", "log", true, true),
+            ("version.json", "cache", true, true),
+        ],
+        "opencode" => &[
+            ("auth.json", "login", false, true),
+            ("opencode.db", "sessions", false, true),
+            ("log", "log", true, true),
+            ("shell", "state", false, true),
+        ],
+        "pi" => &[
+            ("auth.json", "login", false, true),
+            ("mcp-auth.json", "login", false, true),
+            ("settings.json", "config", false, true),
+            ("sessions", "sessions", false, true),
+            ("extensions", "plugins", false, true),
+            ("skills", "plugins", false, true),
+            ("bin", "program", false, true),
+            ("install", "program", false, true),
+            ("win-git-bash", "program", false, true),
+            ("tmp/extensions", "cache", true, true),
+            ("install/staging", "temp", true, true),
+        ],
+        "hermes" => &[
+            ("auth.json", "login", false, true),
+            (".env", "login", false, true),
+            ("config.yaml", "config", false, true),
+            ("state.db", "sessions", false, true),
+            ("profiles", "sessions", false, true),
+            ("hermes-agent", "program", false, true),
+            ("bin", "program", false, true),
+            ("installs", "program", false, true),
+            ("tools", "program", false, true),
+            ("logs", "log", true, true),
+            ("cache", "cache", true, true),
+        ],
+        "deepseek_harness" => &[
+            (".credentials.yaml", "login", false, true),
+            (".env", "login", false, true),
+            ("cordis.patch.yml", "config", false, true),
+            ("sessions", "sessions", false, true),
+            ("profiles", "config", false, true),
+            ("skills", "plugins", false, true),
+        ],
+        "antigravity" => &[
+            ("builtin", "program", false, false),
+            ("brain", "sessions", false, true),
+            ("plugin_data", "state", false, true),
+            ("cache/projects.json", "state", false, true),
+            ("cache/last_conversations.json", "cache", true, true),
+            ("updater", "cache", true, true),
+        ],
+        _ => &[],
+    };
+
+    let mut out = Vec::with_capacity(specs.len() + 1);
+    if harness == "claude_code"
+        && is_default_home
+        && let Some(parent) = home.parent()
+    {
+        let sidecar = parent.join(".claude.json");
+        out.push(HomePart {
+            path: sidecar.to_string_lossy().into_owned(),
+            kind: "config".to_string(),
+            disposable: false,
+            verified: true,
+            exists: sidecar.exists(),
+            size_bytes: file_size_bytes(&sidecar),
+        });
+    }
+    for (rel, kind, disposable, verified) in specs {
+        let full = home.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let exists = full.exists();
+        out.push(HomePart {
+            path: full.to_string_lossy().into_owned(),
+            kind: (*kind).to_string(),
+            disposable: *disposable,
+            verified: *verified,
+            exists,
+            size_bytes: if exists { dir_size_bytes(&full) } else { 0 },
+        });
+    }
+    out
+}
+
+fn detect_credential_overrides(harness: &str, platform: &str, env: &EnvSnapshot) -> Vec<String> {
+    let vars: &[&str] = match harness {
+        "claude_code" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "ANTHROPIC_PROFILE",
+            "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+            "CLAUDE_CODE_PLUGIN_SEED_DIR",
+            "CLAUDE_CODE_DEBUG_LOGS_DIR",
+        ],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_SQLITE_HOME"],
+        "opencode" => &[
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENCODE_CONFIG_DIR",
+            "OPENCODE_DB",
+        ],
+        "pi" => &[
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "PI_CODING_AGENT_SESSION_DIR",
+        ],
+        "hermes" => &["OPENROUTER_API_KEY", "NOUS_API_KEY", "OPENAI_API_KEY"],
+        "deepseek_harness" => &["DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL"],
+        "antigravity" => &["GEMINI_API_KEY", "AGY_ADC_AUTH"],
+        _ => &[],
+    };
+    let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    for var in vars {
+        if (env.process_var(var, platform).is_some() || env.persistent_var(var, platform).is_some())
+            && seen.insert(*var)
+        {
+            found.push((*var).to_string());
+        }
+    }
+    found
+}
+
+fn list_hermes_profiles(home: &Path) -> (Vec<String>, Option<String>) {
+    let active = std::fs::read_to_string(home.join("active_profile"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let profiles_dir = home.join("profiles");
+    let mut profiles = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&profiles_dir) {
+        for entry in entries.filter_map(Result::ok) {
+            if entry.file_type().ok().is_some_and(|ft| ft.is_dir())
+                && let Some(name) = entry.file_name().to_str()
+            {
+                profiles.push(name.to_string());
+            }
+        }
+    }
+    profiles.sort();
+    (profiles, active)
+}
+
+fn detect_co_tenants(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    home_path: Option<&Path>,
+    hermes_profiles: &[String],
+) -> Vec<CoTenant> {
+    let mut out = Vec::new();
+    match harness {
+        "claude_code" => {
+            let vscode_present = vars
+                .home
+                .as_deref()
+                .is_some_and(|h| has_vscode_claude_extension(h));
+            out.push(CoTenant {
+                name: "VS Code Claude Code extension".to_string(),
+                present: vscode_present,
+                impact: "Shares ~/.claude configuration, login and sessions".to_string(),
+                size_bytes: None,
+            });
+            out.push(CoTenant {
+                name: "Claude Desktop / JetBrains plugin".to_string(),
+                present: false,
+                impact: "Recreates ~/.claude and shares user settings when installed".to_string(),
+                size_bytes: None,
+            });
+        }
+        "codex" => {
+            let desktop_db = home_path.map(|h| h.join("sqlite").join("codex.db"));
+            let present = desktop_db.as_deref().is_some_and(Path::is_file);
+            let size = desktop_db
+                .as_deref()
+                .filter(|p| p.is_file())
+                .map(file_size_bytes);
+            out.push(CoTenant {
+                name: "Codex Desktop app".to_string(),
+                present,
+                impact: "Shares CODEX_HOME, threads and sqlite/codex.db".to_string(),
+                size_bytes: size,
+            });
+        }
+        "deepseek_harness" => {
+            let desktop_dir = if platform == "windows" {
+                vars.app_data
+                    .as_deref()
+                    .map(|p| p.join("@deepseek-ai").join("dsh-desktop"))
+            } else if platform == "macos" {
+                vars.home
+                    .as_deref()
+                    .map(|h| h.join("Library/Application Support/@deepseek-ai/dsh-desktop"))
+            } else {
+                None
+            };
+            let desktop_profile = home_path.map(|h| h.join("profiles").join("desktop"));
+            let present = desktop_dir.as_deref().is_some_and(Path::exists)
+                || desktop_profile.as_deref().is_some_and(Path::exists);
+            let size = desktop_profile
+                .as_deref()
+                .filter(|p| p.exists())
+                .map(dir_size_bytes);
+            out.push(CoTenant {
+                name: "DeepSeek Harness Desktop app".to_string(),
+                present,
+                impact: "Shares ~/.dsh (desktop profile and shared CLI state)".to_string(),
+                size_bytes: size,
+            });
+        }
+        "antigravity" => {
+            let ide_dir = vars
+                .home
+                .as_deref()
+                .map(|h| h.join(".gemini").join("antigravity"));
+            let shared_cfg = vars
+                .home
+                .as_deref()
+                .map(|h| h.join(".gemini").join("config"));
+            out.push(CoTenant {
+                name: "Antigravity IDE / App".to_string(),
+                present: ide_dir.as_deref().is_some_and(Path::exists)
+                    || shared_cfg.as_deref().is_some_and(Path::exists),
+                impact:
+                    "Owns ~/.gemini/antigravity and shares ~/.gemini/config (never reset by Vago)"
+                        .to_string(),
+                size_bytes: ide_dir
+                    .as_deref()
+                    .filter(|p| p.exists())
+                    .map(dir_size_bytes),
+            });
+        }
+        "hermes" => {
+            for profile in hermes_profiles {
+                let dir = home_path.map(|h| h.join("profiles").join(profile));
+                let size = dir.as_deref().filter(|p| p.exists()).map(dir_size_bytes);
+                out.push(CoTenant {
+                    name: format!("Hermes profile '{profile}'"),
+                    present: true,
+                    impact: "Named profile home inside root HERMES_HOME with its own state.db and gateway".to_string(),
+                    size_bytes: size,
+                });
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn detect_services(
+    harness: &str,
+    platform: &str,
+    vars: &catalog::Vars,
+    home_path: Option<&Path>,
+    hermes_profiles: &[String],
+) -> Vec<ServiceStatus> {
+    let mut out = Vec::new();
+    match harness {
+        "claude_code" => {
+            let pid = home_path.and_then(find_claude_session_pid);
+            out.push(ServiceStatus {
+                name: "claude --bg sessions / claude remote-control".to_string(),
+                running: pid.is_some(),
+                pid,
+                stop_command: None,
+            });
+        }
+        "codex" => {
+            let pid = home_path.and_then(|h| {
+                read_live_pid(
+                    &h.join("app-server-daemon").join("app-server-updater.pid"),
+                    platform,
+                )
+            });
+            out.push(ServiceStatus {
+                name: "codex app-server daemon".to_string(),
+                running: pid.is_some(),
+                pid,
+                stop_command: None,
+            });
+        }
+        "opencode" => {
+            let state_file = vars.home.as_deref().map(|h| {
+                h.join(".local")
+                    .join("state")
+                    .join("opencode")
+                    .join("service.json")
+            });
+            let pid = state_file
+                .as_deref()
+                .and_then(|path| read_json_pid(path, platform));
+            out.push(ServiceStatus {
+                name: "opencode serve --service".to_string(),
+                running: pid.is_some(),
+                pid,
+                stop_command: Some("opencode service stop".to_string()),
+            });
+        }
+        "hermes" => {
+            let root_pid = home_path.and_then(|h| read_live_pid(&h.join("gateway.pid"), platform));
+            out.push(ServiceStatus {
+                name: "hermes gateway (root)".to_string(),
+                running: root_pid.is_some(),
+                pid: root_pid,
+                stop_command: Some("hermes gateway stop".to_string()),
+            });
+            for profile in hermes_profiles {
+                let p_pid = home_path.and_then(|h| {
+                    read_live_pid(
+                        &h.join("profiles").join(profile).join("gateway.pid"),
+                        platform,
+                    )
+                });
+                out.push(ServiceStatus {
+                    name: format!("hermes gateway (profile {profile})"),
+                    running: p_pid.is_some(),
+                    pid: p_pid,
+                    stop_command: Some(format!("hermes -p {profile} gateway stop")),
+                });
+            }
+        }
+        "antigravity" => {
+            out.push(ServiceStatus {
+                name: "agy remote-control".to_string(),
+                running: false,
+                pid: None,
+                stop_command: Some("agy remote-control stop".to_string()),
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+fn outside_writes_for(harness: &str, platform: &str) -> Vec<String> {
+    match harness {
+        "claude_code" => {
+            let mut list = vec![
+                "~/.claude/child-logs/ (remote-control logs stay in default ~/.claude)".to_string(),
+                "~/.config/anthropic or %APPDATA%\\Anthropic (keyless Console sign-ins)"
+                    .to_string(),
+            ];
+            if platform == "windows" {
+                list.push("%LOCALAPPDATA%\\claude-cli-nodejs\\Cache (MCP server logs)".to_string());
+            } else if platform == "macos" {
+                list.push("macOS Keychain (login credentials)".to_string());
+            }
+            list
+        }
+        "codex" => {
+            let mut list = vec![
+                "~/.agents/skills (read without switch)".to_string(),
+                "OS credential store (Codex Auth / Codex MCP Credentials when keyring store is active)".to_string(),
+            ];
+            if platform == "windows" {
+                list.push("%USERPROFILE%\\.sbx-denybin (Windows sandbox stubs)".to_string());
+            }
+            list
+        }
+        "opencode" => vec![
+            "~/.agents/skills (unless OPENCODE_TEST_HOME is set)".to_string(),
+            "~/.claude skills (unless OPENCODE_DISABLE_CLAUDE_CODE=1)".to_string(),
+            "Shared background service port (28894 Windows / 49374 POSIX) unless --standalone"
+                .to_string(),
+        ],
+        "pi" => vec!["~/.agents/skills (unless --no-skills or HOME redirected)".to_string()],
+        "hermes" => vec![
+            "$XDG_STATE_HOME/hermes/gateway-locks (unless HERMES_GATEWAY_LOCK_DIR is set)"
+                .to_string(),
+            "~/.agents/skills (if configured in skills.external_dirs)".to_string(),
+        ],
+        "deepseek_harness" => vec!["~/.agents/skills and ~/.agents/AGENTS.md".to_string()],
+        "antigravity" => vec![
+            "OS keyring login (shared across every copy)".to_string(),
+            "~/.gemini/config (shared with Antigravity IDE / App)".to_string(),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn has_vscode_claude_extension(home: &Path) -> bool {
+    !find_vscode_claude_binaries(home, catalog::platform()).is_empty()
+}
+
+/// Find private Claude Code binaries bundled inside VS Code / VS Code Insiders extensions.
+#[must_use]
+pub fn find_vscode_claude_binaries(home: &Path, platform: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let binary = if platform == "windows" {
+        "claude.exe"
+    } else {
+        "claude"
+    };
+    for ext_root in [
+        home.join(".vscode").join("extensions"),
+        home.join(".vscode-insiders").join("extensions"),
+    ] {
+        let Ok(entries) = std::fs::read_dir(&ext_root) else {
+            continue;
+        };
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                if lower.starts_with("anthropic.claude-code-")
+                    && entry.file_type().ok().is_some_and(|ft| ft.is_dir())
+                {
+                    Some(entry.path())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            for candidate in [
+                dir.join("resources").join("native-binary").join(binary),
+                dir.join("bin").join(binary),
+            ] {
+                if candidate.is_file() {
+                    found.push(candidate);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn find_claude_session_pid(home: &Path) -> Option<u32> {
+    let sessions_dir = home.join("sessions");
+    let entries = std::fs::read_dir(&sessions_dir).ok()?;
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+            && let Ok(pid) = stem.parse::<u32>()
+            && is_pid_alive(pid)
+        {
+            return Some(pid);
+        }
+    }
+    None
+}
+
+fn read_live_pid(path: &Path, _platform: &str) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let pid: u32 = text.trim().parse().ok()?;
+    is_pid_alive(pid).then_some(pid)
+}
+
+fn read_json_pid(path: &Path, _platform: &str) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let pid = val.get("pid").and_then(serde_json::Value::as_u64)?;
+    let pid = u32::try_from(pid).ok()?;
+    is_pid_alive(pid).then_some(pid)
+}
+
+/// Check whether `pid` currently exists on the host OS without opening handles into it.
+#[must_use]
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").join(pid.to_string()).exists()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let filter = format!("PID eq {pid}");
+        Command::new("tasklist")
+            .args(["/FI", &filter, "/NH", "/FO", "CSV"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .is_some_and(|out| {
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+            })
+    }
+}
+
+fn read_claude_settings_env(path: &Path, key: &str) -> Result<Option<String>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("{} could not be read: {err}", path.display()))?;
+    let json: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|err| format!("{} is not valid JSON: {err}", path.display()))?;
+    let val = json
+        .get("env")
+        .and_then(|env| env.get(key))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(val)
+}
+
+fn lookup_var<'a>(
+    map: &'a BTreeMap<String, String>,
+    name: &str,
+    platform: &str,
+) -> Option<&'a str> {
+    if let Some(val) = map.get(name).filter(|v| !v.is_empty()) {
+        return Some(val.as_str());
+    }
+    if platform == "windows" {
+        return map
+            .iter()
+            .find(|(k, v)| k.eq_ignore_ascii_case(name) && !v.is_empty())
+            .map(|(_, v)| v.as_str());
+    }
+    None
+}
+
+fn read_persistent_env(platform: &str) -> (BTreeMap<String, String>, Option<String>) {
+    if platform == "windows" {
+        read_windows_hkcu_env()
+    } else {
+        read_unix_login_shell_env()
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_hkcu_env() -> (BTreeMap<String, String>, Option<String>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("reg.exe");
+    cmd.args(["query", r"HKCU\Environment"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    match run_with_timeout(cmd, Duration::from_secs(3)) {
+        Ok(stdout) => (parse_reg_query_env(&stdout), None),
+        Err(err) => (BTreeMap::new(), Some(err)),
+    }
+}
+
+#[cfg(not(windows))]
+fn read_windows_hkcu_env() -> (BTreeMap<String, String>, Option<String>) {
+    (BTreeMap::new(), None)
+}
+
+#[cfg(not(windows))]
+fn read_unix_login_shell_env() -> (BTreeMap<String, String>, Option<String>) {
+    let Ok(shell) = std::env::var("SHELL") else {
+        return (BTreeMap::new(), None);
+    };
+    if shell.trim().is_empty() {
+        return (BTreeMap::new(), None);
+    }
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lic", "env"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    match run_with_timeout(cmd, Duration::from_secs(3)) {
+        Ok(stdout) => (parse_unix_env_lines(&stdout), None),
+        Err(err) => (BTreeMap::new(), Some(err)),
+    }
+}
+
+#[cfg(windows)]
+fn read_unix_login_shell_env() -> (BTreeMap<String, String>, Option<String>) {
+    (BTreeMap::new(), None)
+}
+
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("failed to spawn environment reader: {err}"))?;
+    let Some(mut stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("missing stdout pipe".to_string());
+    };
+    let reader = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(format!("timed out after {} s", timeout.as_secs()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err(err.to_string());
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "exited with {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parse `reg.exe query HKCU\Environment` output lines into a map.
+#[must_use]
+pub fn parse_reg_query_env(output: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("HKEY_") {
+            continue;
+        }
+        // Format: `<Name>    REG_SZ|REG_EXPAND_SZ    <Value>`
+        let Some((name, rest)) = trimmed.split_once("    ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some((reg_type, value)) = rest.split_once("    ") else {
+            continue;
+        };
+        if matches!(reg_type.trim(), "REG_SZ" | "REG_EXPAND_SZ") {
+            let value = value.trim();
+            if !value.is_empty() {
+                map.insert(name.trim().to_string(), value.to_string());
+            }
+        }
+    }
+    map
+}
+
+/// Parse `env` output (`KEY=VALUE` lines) into a map.
+#[must_use]
+pub fn parse_unix_env_lines(output: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in output.lines() {
+        if let Some((key, value)) = line.split_once('=')
+            && !key.is_empty()
+            && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            && !value.is_empty()
+        {
+            map.insert(key.to_string(), value.to_string());
+        }
+    }
+    map
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("vago-core-home-{tag}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolves_home_conflicts_across_process_persistent_and_claude_settings() {
+        let dir = TempDir::new("conflict");
+        let default_claude = dir.0.join(".claude");
+        let proc_dir = dir.0.join("from-process");
+        let persist_dir = dir.0.join("from-persistent");
+        let settings_dir = dir.0.join("from-settings");
+        std::fs::create_dir_all(&default_claude).unwrap();
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        std::fs::create_dir_all(&settings_dir).unwrap();
+
+        std::fs::write(
+            default_claude.join("settings.json"),
+            serde_json::json!({ "env": { "CLAUDE_CONFIG_DIR": settings_dir.to_string_lossy() } })
+                .to_string(),
+        )
+        .unwrap();
+
+        let vars = catalog::Vars {
+            home: Some(dir.0.clone()),
+            ..Default::default()
+        };
+        let mut env = EnvSnapshot::default();
+        env.process.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            proc_dir.to_string_lossy().into_owned(),
+        );
+        env.persistent.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            persist_dir.to_string_lossy().into_owned(),
+        );
+
+        let resolved = resolve_system_home("claude_code", "linux", &vars, &env);
+        assert_eq!(resolved.source, "environment");
+        assert_eq!(
+            resolved.path.as_deref(),
+            Some(canonicalize_clean(&proc_dir).to_string_lossy().as_ref())
+        );
+        assert_eq!(resolved.conflicts.len(), 2);
+        assert_eq!(resolved.conflicts[0].source, "persistent_environment");
+        assert_eq!(resolved.conflicts[1].source, "user_settings");
+    }
+
+    #[test]
+    fn parses_windows_registry_and_unix_env_outputs() {
+        let reg = "\r\nHKEY_CURRENT_USER\\Environment\r\n    CODEX_HOME    REG_SZ    D:\\Homes\\codex\r\n    PATH    REG_EXPAND_SZ    C:\\Bin\r\n";
+        let parsed = parse_reg_query_env(reg);
+        assert_eq!(
+            parsed.get("CODEX_HOME").map(String::as_str),
+            Some(r"D:\Homes\codex")
+        );
+        assert_eq!(parsed.get("PATH").map(String::as_str), Some(r"C:\Bin"));
+
+        let unix = "ignored banner\nCLAUDE_CONFIG_DIR=/tmp/c\nEMPTY=\n";
+        let parsed_unix = parse_unix_env_lines(unix);
+        assert_eq!(
+            parsed_unix.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/tmp/c")
+        );
+        assert!(!parsed_unix.contains_key("EMPTY"));
+    }
+
+    #[test]
+    fn inspect_reports_credential_override_names_never_values_and_sizes() {
+        let dir = TempDir::new("inspect");
+        let home = dir.0.join(".claude");
+        std::fs::create_dir_all(home.join("debug")).unwrap();
+        std::fs::write(home.join(".credentials.json"), "super-secret-token").unwrap();
+        std::fs::write(home.join("debug").join("run.log"), "1234567890").unwrap();
+        std::fs::write(dir.0.join(".claude.json"), "{}").unwrap();
+
+        let vars = catalog::Vars {
+            home: Some(dir.0.clone()),
+            ..Default::default()
+        };
+        let mut env = EnvSnapshot::default();
+        env.process
+            .insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string());
+
+        let resolved = resolve_system_home("claude_code", "linux", &vars, &env);
+        assert!(resolved.login_present);
+        assert!(resolved.size_bytes >= 30);
+
+        let inspection = inspect_home("claude_code", "linux", &vars, &env, Some(&home), true);
+        assert_eq!(inspection.credential_overrides, vec!["ANTHROPIC_API_KEY"]);
+        let debug_part = inspection
+            .parts
+            .iter()
+            .find(|p| p.path.ends_with("debug"))
+            .unwrap();
+        assert!(debug_part.disposable);
+        assert!(debug_part.verified);
+        assert_eq!(debug_part.size_bytes, 10);
+    }
+}

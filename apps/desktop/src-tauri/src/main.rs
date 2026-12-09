@@ -7,6 +7,7 @@ mod error;
 use cli::{Cli, StartupInfo};
 use error::{CmdError, CmdResult};
 use imago_shell::{DARK_GROUND, LIGHT_GROUND, Material, Options, on_run_event, open_main, plugin};
+use serde_json::Value;
 use tauri::State;
 
 struct AppState {
@@ -19,6 +20,37 @@ async fn startup(state: State<'_, AppState>) -> CmdResult<StartupInfo> {
     tauri::async_runtime::spawn_blocking(move || cli.startup())
         .await
         .map_err(|error| CmdError::failed(format!("startup probe cancelled: {error}"), None))?
+}
+
+#[tauri::command]
+async fn list_installations(
+    state: State<'_, AppState>,
+    harness: Option<String>,
+    check_updates: Option<bool>,
+) -> CmdResult<Value> {
+    let cli = state.cli.clone();
+    let updates = check_updates.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        cli.list_installations(harness.as_deref(), updates)
+    })
+    .await
+    .map_err(|error| CmdError::failed(format!("list command cancelled: {error}"), None))?
+}
+
+#[tauri::command]
+async fn describe_installation(state: State<'_, AppState>, target: String) -> CmdResult<Value> {
+    let cli = state.cli.clone();
+    tauri::async_runtime::spawn_blocking(move || cli.describe_installation(&target))
+        .await
+        .map_err(|error| CmdError::failed(format!("describe command cancelled: {error}"), None))?
+}
+
+#[tauri::command]
+async fn scan_folder(state: State<'_, AppState>, folder: String) -> CmdResult<Value> {
+    let cli = state.cli.clone();
+    tauri::async_runtime::spawn_blocking(move || cli.scan_folder(&folder))
+        .await
+        .map_err(|error| CmdError::failed(format!("scan command cancelled: {error}"), None))?
 }
 
 fn main() {
@@ -42,7 +74,12 @@ fn main() {
             open_main(app.handle(), options)?;
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![startup])
+        .invoke_handler(tauri::generate_handler![
+            startup,
+            list_installations,
+            describe_installation,
+            scan_folder,
+        ])
         .build(tauri::generate_context!())
         .expect("the Vago window failed to start")
         // Keep the app alive while imago-shell rebuilds the window after a WebView2 process loss.

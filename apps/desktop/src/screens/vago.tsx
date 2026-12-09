@@ -1,24 +1,31 @@
-// Root window component for Vago on Imago's AppWindow shell.
+// Root window component for Vago on Imago's AppWindow shell, wired to live `vago` CLI commands.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppWindow, ScreenBoundary, useNotify, useWindow, type AppView } from '@acaprino/imago';
 import { useCommand } from '@acaprino/sigrid/assemblies';
 import { Note } from '@acaprino/sigrid/components';
 import { Button, Cluster, Column, Icon } from '@acaprino/sigrid/primitives';
 import { api, errorText } from '../api.ts';
-import { HARNESS_CATALOG } from '../catalog.ts';
 import {
+  applyDescribeError,
+  applyDescribeSuccess,
+  applyListError,
+  applyListSuccess,
   applyStartupError,
   applyStartupSuccess,
-  findHarness,
+  findRecord,
+  hasUpdateAvailable,
   initialState,
   markChecking,
-  selectHarness,
+  markDescribeLoading,
+  markListLoading,
+  selectTarget,
   toggleInspector,
 } from '../state.ts';
-import type { ViewId } from '../types.ts';
+import type { ScanReport, ViewId } from '../types.ts';
 import { HarnessesScreen } from './harnesses.tsx';
 import { HistoryScreen } from './history.tsx';
 import { HarnessInspector } from './inspector.tsx';
+import { ScanDialog } from './scan.tsx';
 import { SettingsDialog } from './settings.tsx';
 import { Status } from './status.tsx';
 
@@ -30,18 +37,55 @@ const VIEWS: readonly AppView<ViewId>[] = [
 export function Vago() {
   const [state, setState] = useState(initialState);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const notify = useNotify();
   const window_ = useWindow();
 
-  const checkCli = useCallback(async (announce = false) => {
+  const loadInstallations = useCallback(async (opts: { checkUpdates?: boolean; announce?: boolean } = {}) => {
+    const checkUpdates = opts.checkUpdates ?? false;
+    setState((current) => markListLoading(current, checkUpdates));
+    try {
+      const list = await api.listInstallations({ checkUpdates });
+      setState((current) => applyListSuccess(current, list));
+      if (opts.announce) {
+        if (checkUpdates) {
+          const updates = list.installations.filter(hasUpdateAvailable).length;
+          notify(
+            updates > 0
+              ? `${updates} update${updates === 1 ? '' : 's'} available`
+              : 'All discovered harnesses are up to date',
+            { id: 'vago.updates' },
+          );
+        } else {
+          notify(`Refreshed ${list.installations.length} installation entries`, { id: 'vago.list' });
+        }
+      }
+    } catch (error) {
+      const message = errorText(error);
+      setState((current) => applyListError(current, message));
+      if (opts.announce) {
+        notify(message, { id: 'vago.list', kind: 'error' });
+      }
+    }
+  }, [notify]);
+
+  const loadDescription = useCallback(async (target: string) => {
+    setState((current) => markDescribeLoading(current));
+    try {
+      const description = await api.describeInstallation(target);
+      setState((current) => applyDescribeSuccess(current, description));
+    } catch (error) {
+      setState((current) => applyDescribeError(current, target, errorText(error)));
+    }
+  }, []);
+
+  const refreshAll = useCallback(async (announce = false) => {
     setState((current) => markChecking(current));
     try {
       const startup = await api.startup();
       setState((current) => applyStartupSuccess(current, startup));
-      if (announce) {
-        notify(`Connected to ${startup.identity.name} ${startup.identity.version}`, { id: 'vago.cli' });
-      }
+      await loadInstallations({ checkUpdates: false, announce });
     } catch (error) {
       const message = errorText(error);
       setState((current) => applyStartupError(current, message));
@@ -49,25 +93,72 @@ export function Vago() {
         notify(message, { id: 'vago.cli', kind: 'error' });
       }
     }
-  }, [notify]);
+  }, [loadInstallations, notify]);
 
   useEffect(() => {
-    void checkCli(false);
-  }, [checkCli]);
+    void refreshAll(false);
+  }, [refreshAll]);
+
+  useEffect(() => {
+    if (
+      state.cliStatus !== 'ready'
+      || !state.inspectorOpen
+      || !state.selectedTarget
+      || state.description?.installation.target === state.selectedTarget
+    ) {
+      return;
+    }
+    void loadDescription(state.selectedTarget);
+  }, [
+    state.cliStatus,
+    state.inspectorOpen,
+    state.selectedTarget,
+    state.description?.installation.target,
+    loadDescription,
+  ]);
 
   useEffect(() => {
     const label = VIEWS.find((item) => item.id === state.view)?.label ?? 'Harnesses';
     window_.setTitle(`${label} - Vago`);
   }, [window_, state.view]);
 
+  const dialogOpen = settingsOpen || scanOpen;
+  const cliUnavailable = state.cliStatus === 'error';
+  const busy = state.cliStatus === 'checking' || state.listStatus === 'loading';
+
   useCommand({
     id: 'vago.refresh',
-    label: 'Check CLI',
+    label: 'Refresh installations',
     group: 'Vago',
     keys: 'R',
     icon: <Icon name="refresh" />,
-    when: !settingsOpen,
-    run: () => checkCli(true),
+    when: !dialogOpen,
+    run: async () => {
+      await refreshAll(true);
+      if (state.inspectorOpen && state.selectedTarget) {
+        await loadDescription(state.selectedTarget);
+      }
+    },
+  });
+
+  useCommand({
+    id: 'vago.checkUpdates',
+    label: 'Check for updates',
+    group: 'Vago',
+    keys: 'U',
+    icon: <Icon name="download" />,
+    when: state.cliStatus === 'ready' && !dialogOpen,
+    run: () => loadInstallations({ checkUpdates: true, announce: true }),
+  });
+
+  useCommand({
+    id: 'vago.scan',
+    label: 'Scan folder for portable copies',
+    group: 'Vago',
+    keys: 'Shift+S',
+    icon: <Icon name="folder" />,
+    when: state.cliStatus === 'ready' && !dialogOpen,
+    run: () => setScanOpen(true),
   });
 
   useCommand({
@@ -76,7 +167,7 @@ export function Vago() {
     group: 'Vago',
     keys: 'I',
     icon: <Icon name="info" />,
-    when: state.view === 'harnesses' && state.cliStatus !== 'error' && !settingsOpen,
+    when: state.view === 'harnesses' && !cliUnavailable && !dialogOpen,
     run: () => setState((current) => toggleInspector(current)),
   });
 
@@ -89,8 +180,17 @@ export function Vago() {
     run: () => setSettingsOpen(true),
   });
 
-  const selectedEntry = findHarness(HARNESS_CATALOG, state.selectedHarness);
-  const cliUnavailable = state.cliStatus === 'error';
+  const selectedRecord = findRecord(state.installations, state.selectedTarget);
+
+  const handleScanned = useCallback((report: ScanReport) => {
+    if (report.found.length > 0) {
+      notify(
+        `Registered ${report.added} of ${report.found.length} scanned portable cop${report.found.length === 1 ? 'y' : 'ies'}`,
+        { id: 'vago.scan' },
+      );
+      void loadInstallations({ checkUpdates: false, announce: false });
+    }
+  }, [loadInstallations, notify]);
 
   let screen;
   if (cliUnavailable) {
@@ -100,7 +200,7 @@ export function Vago() {
           tone="error"
           title="Vago's command line is not available"
           actions={(
-            <Button variant="outline" onAction={() => checkCli(true)}>
+            <Button variant="outline" onAction={() => refreshAll(true)}>
               <Icon name="refresh" />Retry
             </Button>
           )}
@@ -115,8 +215,13 @@ export function Vago() {
         searchRef={searchRef}
         query={state.query}
         onQueryChange={(next) => setState((current) => ({ ...current, query: next }))}
-        selected={state.selectedHarness}
-        onSelect={(id) => setState((current) => selectHarness(current, id))}
+        installations={state.installations}
+        listStatus={state.listStatus}
+        listError={state.listError}
+        checkingUpdates={state.checkingUpdates}
+        selectedTarget={state.selectedTarget}
+        onSelect={(target) => setState((current) => selectTarget(current, target))}
+        onRetry={() => loadInstallations({ checkUpdates: false, announce: false })}
         startup={state.startup}
       />
     );
@@ -138,11 +243,19 @@ export function Vago() {
       status={<Status state={state} />}
       inspector={
         !cliUnavailable && state.view === 'harnesses' ? (
-          <ScreenBoundary of={state.selectedHarness}>
+          <ScreenBoundary of={state.selectedTarget}>
             <HarnessInspector
-              harness={selectedEntry}
+              record={selectedRecord}
+              description={state.description}
+              describeStatus={state.describeStatus}
+              describeError={state.describeError}
               open={state.inspectorOpen}
               onOpenChange={(open) => setState((current) => toggleInspector(current, open))}
+              onRefreshDescription={async () => {
+                if (state.selectedTarget) {
+                  await loadDescription(state.selectedTarget);
+                }
+              }}
             />
           </ScreenBoundary>
         ) : undefined
@@ -152,14 +265,19 @@ export function Vago() {
           <Button variant="outline" command="vago.settings">
             <Icon name="settings" />Settings
           </Button>
-          <Button variant="default" command="vago.refresh" loading={state.cliStatus === 'checking'} loadingText="Checking…">
-            <Icon name="refresh" />Check CLI
+          <Button variant="default" command="vago.refresh" loading={busy} loadingText="Refreshing…">
+            <Icon name="refresh" />Refresh
           </Button>
         </Cluster>
       )}
-      hints={['vago.refresh', 'vago.inspector', 'vago.settings']}
+      hints={['vago.refresh', 'vago.checkUpdates', 'vago.scan', 'vago.inspector']}
     >
       {screen}
+      <ScanDialog
+        open={scanOpen}
+        onOpenChange={setScanOpen}
+        onScanned={handleScanned}
+      />
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}

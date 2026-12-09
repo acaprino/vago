@@ -5,6 +5,7 @@
 
 use crate::error::{CmdError, CmdResult};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,8 +16,18 @@ use std::time::{Duration, Instant};
 /// Environment variable overriding the `vago` CLI path during development.
 pub const VARIABLE: &str = "VAGO_CLI";
 
-/// Maximum wait for a read-only CLI probe (`vago --identity`).
+/// Maximum wait for a fast CLI probe (`vago --identity`).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum wait for a local read-only CLI command (`list`, `describe`, `scan`).
+pub const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Maximum wait for a CLI command that checks remote version feeds (`list --check-updates`).
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(35);
+
+const INSTALLATIONS_SCHEMA: &str = "vago.installations/1";
+const DESCRIPTION_SCHEMA: &str = "vago.description/1";
+const SCAN_SCHEMA: &str = "vago.scan/1";
 
 /// Machine-readable identity returned by `vago --identity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,17 +58,17 @@ pub struct Launcher {
 }
 
 impl Launcher {
-    /// Locate `vago` from `VAGO_CLI`, or beside the running `vago-ui` binary, configured for `--identity`.
-    pub fn identity_beside_this_program() -> CmdResult<Self> {
+    /// Locate `vago` from `VAGO_CLI`, or beside the running `vago-ui` binary, configured with `args`.
+    pub fn beside_this_program(args: Vec<OsString>) -> CmdResult<Self> {
         let named = std::env::var_os(VARIABLE).filter(|value| !value.is_empty());
         let exe = std::env::current_exe().map_err(|error| {
             CmdError::failed(format!("could not locate this executable: {error}"), None)
         })?;
-        Self::resolve_identity(named.map(PathBuf::from), &exe)
+        Self::resolve(named.map(PathBuf::from), &exe, args)
     }
 
     /// Resolve `named` if given, otherwise `<exe_dir>/vago(.exe)`, refusing a missing file.
-    pub fn resolve_identity(named: Option<PathBuf>, exe: &Path) -> CmdResult<Self> {
+    pub fn resolve(named: Option<PathBuf>, exe: &Path, args: Vec<OsString>) -> CmdResult<Self> {
         let program = match named {
             Some(path) => path,
             None => exe.with_file_name(executable_name()),
@@ -73,7 +84,7 @@ impl Launcher {
         }
         Ok(Self {
             program,
-            args: vec![OsString::from("--identity")],
+            args,
             env: Vec::new(),
         })
     }
@@ -183,41 +194,112 @@ impl Launcher {
 /// Client handle shared across Tauri commands.
 #[derive(Clone)]
 pub struct Cli {
-    launcher: Arc<dyn Fn() -> CmdResult<Launcher> + Send + Sync>,
-    timeout: Duration,
+    launcher: Arc<dyn Fn(Vec<OsString>) -> CmdResult<Launcher> + Send + Sync>,
+    probe_timeout: Duration,
+    read_timeout: Duration,
+    network_timeout: Duration,
 }
 
 impl Cli {
-    /// Locate `vago` beside `vago-ui` (or via `VAGO_CLI`) on each check so recovery works after
+    /// Locate `vago` beside `vago-ui` (or via `VAGO_CLI`) on each command so recovery works after
     /// the user restores the binary.
     pub fn beside_this_program() -> Self {
         Self {
-            launcher: Arc::new(Launcher::identity_beside_this_program),
-            timeout: PROBE_TIMEOUT,
+            launcher: Arc::new(Launcher::beside_this_program),
+            probe_timeout: PROBE_TIMEOUT,
+            read_timeout: READ_TIMEOUT,
+            network_timeout: NETWORK_TIMEOUT,
         }
     }
 
     #[cfg(test)]
     fn with_launcher(
-        launcher: impl Fn() -> CmdResult<Launcher> + Send + Sync + 'static,
+        launcher: impl Fn(Vec<OsString>) -> CmdResult<Launcher> + Send + Sync + 'static,
         timeout: Duration,
     ) -> Self {
         Self {
             launcher: Arc::new(launcher),
-            timeout,
+            probe_timeout: timeout,
+            read_timeout: timeout,
+            network_timeout: timeout,
         }
     }
 
     /// Run `vago --identity` and verify that the binary identifies itself as `vago`.
     pub fn startup(&self) -> CmdResult<StartupInfo> {
-        let launcher = (self.launcher)()?;
-        let stdout = launcher.run(self.timeout)?;
+        let launcher = (self.launcher)(vec![OsString::from("--identity")])?;
+        let stdout = launcher.run(self.probe_timeout)?;
         let identity = parse_identity(&stdout, &launcher.program)?;
         Ok(StartupInfo {
             cli_path: launcher.program.display().to_string(),
             identity,
         })
     }
+
+    /// Run `vago list [<harness>] [--check-updates] --json` and return the `vago.installations/1` JSON.
+    pub fn list_installations(
+        &self,
+        harness: Option<&str>,
+        check_updates: bool,
+    ) -> CmdResult<Value> {
+        let args = list_args(harness, check_updates)?;
+        let timeout = if check_updates {
+            self.network_timeout
+        } else {
+            self.read_timeout
+        };
+        let launcher = (self.launcher)(args)?;
+        let stdout = launcher.run(timeout)?;
+        parse_schema_json(&stdout, &launcher.program, "list", INSTALLATIONS_SCHEMA)
+    }
+
+    /// Run `vago describe <target> --json` and return the `vago.description/1` JSON.
+    pub fn describe_installation(&self, target: &str) -> CmdResult<Value> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(CmdError::refused("Select an installation to inspect."));
+        }
+        let args = vec![
+            OsString::from("describe"),
+            OsString::from(trimmed),
+            OsString::from("--json"),
+        ];
+        let launcher = (self.launcher)(args)?;
+        let stdout = launcher.run(self.read_timeout)?;
+        parse_schema_json(&stdout, &launcher.program, "describe", DESCRIPTION_SCHEMA)
+    }
+
+    /// Run `vago scan <folder> --json` and return the `vago.scan/1` JSON.
+    pub fn scan_folder(&self, folder: &str) -> CmdResult<Value> {
+        let trimmed = folder.trim();
+        if trimmed.is_empty() {
+            return Err(CmdError::refused("Enter a folder path to scan."));
+        }
+        let args = vec![
+            OsString::from("scan"),
+            OsString::from(trimmed),
+            OsString::from("--json"),
+        ];
+        let launcher = (self.launcher)(args)?;
+        let stdout = launcher.run(self.read_timeout)?;
+        parse_schema_json(&stdout, &launcher.program, "scan", SCAN_SCHEMA)
+    }
+}
+
+fn list_args(harness: Option<&str>, check_updates: bool) -> CmdResult<Vec<OsString>> {
+    let mut args = vec![OsString::from("list")];
+    if let Some(id) = harness {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            return Err(CmdError::refused(format!("invalid harness filter: {id:?}")));
+        }
+        args.push(OsString::from(trimmed));
+    }
+    if check_updates {
+        args.push(OsString::from("--check-updates"));
+    }
+    args.push(OsString::from("--json"));
+    Ok(args)
 }
 
 fn parse_identity(stdout: &str, program: &Path) -> CmdResult<CliIdentity> {
@@ -243,9 +325,40 @@ fn parse_identity(stdout: &str, program: &Path) -> CmdResult<CliIdentity> {
     Ok(identity)
 }
 
+fn parse_schema_json(
+    stdout: &str,
+    program: &Path,
+    command: &str,
+    expected_schema: &str,
+) -> CmdResult<Value> {
+    let value: Value = serde_json::from_str(stdout).map_err(|error| {
+        CmdError::failed(
+            format!(
+                "{} returned unreadable JSON for `{command}`: {error}",
+                program.display()
+            ),
+            None,
+        )
+    })?;
+    let actual = value.get("schema").and_then(Value::as_str);
+    if actual != Some(expected_schema) {
+        return Err(CmdError::failed(
+            format!(
+                "{} returned schema {:?} for `{command}`, expected {:?}",
+                program.display(),
+                actual,
+                expected_schema
+            ),
+            None,
+        ));
+    }
+    Ok(value)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[cfg(not(windows))]
     fn fake_launcher(mode: &str) -> Launcher {
@@ -254,6 +367,14 @@ mod tests {
             "wrong_name" => {
                 r#"printf '%s\n' '{"name":"mukade","version":"0.1.0","target":"other"}'"#
             }
+            "list_ok" => r#"printf '%s\n' '{"schema":"vago.installations/1","installations":[]}'"#,
+            "describe_ok" => {
+                r#"printf '%s\n' '{"schema":"vago.description/1","installation":{},"inspection":{}}'"#
+            }
+            "scan_ok" => {
+                r#"printf '%s\n' '{"schema":"vago.scan/1","scanned_folders":[],"found":[],"added":0}'"#
+            }
+            "wrong_schema" => r#"printf '%s\n' '{"schema":"vago.other/99"}'"#,
             "bad_json" => "printf 'not-json\\n'",
             "fail" => "printf 'simulated refusal\\n' >&2; exit 2",
             "hang" => "exec sleep 5",
@@ -271,6 +392,14 @@ mod tests {
         let script = match mode {
             "ok" => r#"echo {"name":"vago","version":"0.1.0","target":"other"}"#,
             "wrong_name" => r#"echo {"name":"mukade","version":"0.1.0","target":"other"}"#,
+            "list_ok" => r#"echo {"schema":"vago.installations/1","installations":[]}"#,
+            "describe_ok" => {
+                r#"echo {"schema":"vago.description/1","installation":{},"inspection":{}}"#
+            }
+            "scan_ok" => {
+                r#"echo {"schema":"vago.scan/1","scanned_folders":[],"found":[],"added":0}"#
+            }
+            "wrong_schema" => r#"echo {"schema":"vago.other/99"}"#,
             "bad_json" => "echo not-json",
             "fail" => "echo simulated refusal 1>&2 & exit /b 2",
             "hang" => "ping -n 6 127.0.0.1 >nul",
@@ -283,15 +412,29 @@ mod tests {
         }
     }
 
-    fn fake_cli(mode: &str, timeout: Duration) -> Cli {
+    fn fake_cli(mode: &str, timeout: Duration) -> (Cli, Arc<Mutex<Vec<Vec<OsString>>>>) {
         let mode = mode.to_string();
-        Cli::with_launcher(move || Ok(fake_launcher(&mode)), timeout)
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&captured);
+        let cli = Cli::with_launcher(
+            move |args| {
+                seen.lock().unwrap().push(args);
+                Ok(fake_launcher(&mode))
+            },
+            timeout,
+        );
+        (cli, captured)
     }
 
     #[test]
     fn missing_cli_is_refused_with_clear_recovery_message() {
         let folder = std::env::temp_dir().join(format!("vago-ui-none-{}", std::process::id()));
-        let err = Launcher::resolve_identity(None, &folder.join("vago-ui")).unwrap_err();
+        let err = Launcher::resolve(
+            None,
+            &folder.join("vago-ui"),
+            vec![OsString::from("--identity")],
+        )
+        .unwrap_err();
         assert_eq!(err.kind, "not_found");
         assert!(err.message.contains(executable_name()), "{}", err.message);
         assert!(err.message.contains(VARIABLE), "{}", err.message);
@@ -300,15 +443,20 @@ mod tests {
     #[test]
     fn explicit_override_path_is_used_when_present() {
         let current = std::env::current_exe().unwrap();
-        let launcher =
-            Launcher::resolve_identity(Some(current.clone()), Path::new("ignored")).unwrap();
+        let launcher = Launcher::resolve(
+            Some(current.clone()),
+            Path::new("ignored"),
+            vec![OsString::from("--identity")],
+        )
+        .unwrap();
         assert_eq!(launcher.program, current);
         assert_eq!(launcher.args, vec![OsString::from("--identity")]);
     }
 
     #[test]
     fn startup_parses_valid_identity_payload() {
-        let info = fake_cli("ok", PROBE_TIMEOUT).startup().unwrap();
+        let (cli, seen) = fake_cli("ok", PROBE_TIMEOUT);
+        let info = cli.startup().unwrap();
         assert_eq!(
             info.identity,
             CliIdentity {
@@ -317,11 +465,18 @@ mod tests {
                 target: "other".to_string(),
             }
         );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            &[vec![OsString::from("--identity")]]
+        );
     }
 
     #[test]
     fn startup_rejects_wrong_name_invalid_json_failure_and_timeout() {
-        let wrong = fake_cli("wrong_name", PROBE_TIMEOUT).startup().unwrap_err();
+        let wrong = fake_cli("wrong_name", PROBE_TIMEOUT)
+            .0
+            .startup()
+            .unwrap_err();
         assert_eq!(wrong.kind, "failed");
         assert!(
             wrong.message.contains("expected \"vago\""),
@@ -329,7 +484,7 @@ mod tests {
             wrong.message
         );
 
-        let bad = fake_cli("bad_json", PROBE_TIMEOUT).startup().unwrap_err();
+        let bad = fake_cli("bad_json", PROBE_TIMEOUT).0.startup().unwrap_err();
         assert_eq!(bad.kind, "failed");
         assert!(
             bad.message.contains("unreadable --identity"),
@@ -337,7 +492,7 @@ mod tests {
             bad.message
         );
 
-        let fail = fake_cli("fail", PROBE_TIMEOUT).startup().unwrap_err();
+        let fail = fake_cli("fail", PROBE_TIMEOUT).0.startup().unwrap_err();
         assert_eq!(fail.kind, "failed");
         assert_eq!(fail.exit_code, Some(2));
         assert!(
@@ -347,9 +502,75 @@ mod tests {
         );
 
         let slow = fake_cli("hang", Duration::from_millis(150))
+            .0
             .startup()
             .unwrap_err();
         assert_eq!(slow.kind, "failed");
         assert!(slow.message.contains("did not finish"), "{}", slow.message);
+    }
+
+    #[test]
+    fn finder_commands_build_expected_cli_args_and_validate_schemas() {
+        let (list_cli, list_seen) = fake_cli("list_ok", PROBE_TIMEOUT);
+        let payload = list_cli.list_installations(Some("codex"), true).unwrap();
+        assert_eq!(payload["schema"], INSTALLATIONS_SCHEMA);
+        assert_eq!(
+            list_seen.lock().unwrap().as_slice(),
+            &[vec![
+                OsString::from("list"),
+                OsString::from("codex"),
+                OsString::from("--check-updates"),
+                OsString::from("--json"),
+            ]]
+        );
+
+        let (desc_cli, desc_seen) = fake_cli("describe_ok", PROBE_TIMEOUT);
+        let desc = desc_cli
+            .describe_installation("claude_code@native")
+            .unwrap();
+        assert_eq!(desc["schema"], DESCRIPTION_SCHEMA);
+        assert_eq!(
+            desc_seen.lock().unwrap().as_slice(),
+            &[vec![
+                OsString::from("describe"),
+                OsString::from("claude_code@native"),
+                OsString::from("--json"),
+            ]]
+        );
+
+        let (scan_cli, scan_seen) = fake_cli("scan_ok", PROBE_TIMEOUT);
+        let scanned = scan_cli.scan_folder("/tmp/portables").unwrap();
+        assert_eq!(scanned["schema"], SCAN_SCHEMA);
+        assert_eq!(
+            scan_seen.lock().unwrap().as_slice(),
+            &[vec![
+                OsString::from("scan"),
+                OsString::from("/tmp/portables"),
+                OsString::from("--json"),
+            ]]
+        );
+    }
+
+    #[test]
+    fn finder_commands_refuse_blank_inputs_and_wrong_schemas() {
+        let (cli, _) = fake_cli("wrong_schema", PROBE_TIMEOUT);
+        assert_eq!(
+            cli.describe_installation("   ").unwrap_err().kind,
+            "refused"
+        );
+        assert_eq!(cli.scan_folder("").unwrap_err().kind, "refused");
+        assert_eq!(
+            cli.list_installations(Some("--bad"), false)
+                .unwrap_err()
+                .kind,
+            "refused"
+        );
+        let mismatch = cli.list_installations(None, false).unwrap_err();
+        assert_eq!(mismatch.kind, "failed");
+        assert!(
+            mismatch.message.contains(INSTALLATIONS_SCHEMA),
+            "{}",
+            mismatch.message
+        );
     }
 }

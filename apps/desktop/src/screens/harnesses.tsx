@@ -1,47 +1,176 @@
-// Harnesses view: one Sigrid Card per catalog harness, searchable with Ctrl+F, opening details in the Inspector.
+// Harnesses view: one Sigrid Card per harness with an ItemList of live discovered copies.
 import type { RefObject } from 'react';
-import { DescriptionList, Empty, Note } from '@acaprino/sigrid/components';
+import { Empty, ItemList, ItemRow, Note, type ItemFact } from '@acaprino/sigrid/components';
 import { Panel } from '@acaprino/sigrid/layout';
-import { Badge, Button, Card, Cluster, Column, Grid, Icon, Input, Text } from '@acaprino/sigrid/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  Cluster,
+  Column,
+  Grid,
+  Icon,
+  Input,
+  Loading,
+  Skeleton,
+  Text,
+  type BadgeTone,
+} from '@acaprino/sigrid/primitives';
 import { HARNESS_CATALOG } from '../catalog.ts';
-import { filterHarnesses } from '../state.ts';
-import type { HarnessCatalogEntry, HarnessId, StartupInfo } from '../types.ts';
+import {
+  formatBytes,
+  groupInstallations,
+  hasUpdateAvailable,
+  isInstalled,
+  type HarnessGroup,
+  type LoadStatus,
+} from '../state.ts';
+import type { InstallationRecord, StartupInfo } from '../types.ts';
 
 interface HarnessesScreenProps {
   readonly searchRef: RefObject<HTMLInputElement | null>;
   readonly query: string;
   readonly onQueryChange: (next: string) => void;
-  readonly selected: HarnessId | null;
-  readonly onSelect: (id: HarnessId) => void;
+  readonly installations: readonly InstallationRecord[];
+  readonly listStatus: LoadStatus;
+  readonly listError: string | null;
+  readonly checkingUpdates: boolean;
+  readonly selectedTarget: string | null;
+  readonly onSelect: (target: string) => void;
+  readonly onRetry: () => Promise<void>;
   readonly startup: StartupInfo | null;
 }
 
+function statusBadge(record: InstallationRecord): { label: string; tone?: BadgeTone } {
+  switch (record.status) {
+    case 'ok':
+      return { label: record.active ? 'Active' : 'Installed', tone: 'success' };
+    case 'running':
+      return { label: 'Running', tone: 'spot' };
+    case 'shadowed':
+      return { label: 'Shadowed', tone: 'warning' };
+    case 'broken':
+      return { label: 'Broken', tone: 'danger' };
+    case 'missing':
+      return { label: 'Missing', tone: 'danger' };
+    case 'not_found':
+      return { label: 'Not found' };
+    default:
+      return { label: record.status };
+  }
+}
+
+function rowTitle(record: InstallationRecord): string {
+  if (record.status === 'not_found') return 'Not installed on system';
+  if (record.bundled) return 'Bundled copy (VS Code)';
+  if (record.kind === 'portable') return record.name;
+  if (record.method === 'unknown') return 'System copy (method unknown)';
+  return `System copy (${record.method})`;
+}
+
+function rowFacts(record: InstallationRecord): readonly ItemFact[] {
+  const facts: ItemFact[] = [];
+  if (record.status === 'not_found') {
+    if (record.home.exists) {
+      facts.push({ text: 'Home folder exists' });
+    }
+    if (record.home.conflicts.length > 0) {
+      facts.push({ text: 'Home conflict', tone: 'strong' });
+    }
+    return facts;
+  }
+
+  if (record.version) {
+    facts.push({ text: `v${record.version}`, numeric: true, tone: 'strong' });
+  } else {
+    facts.push({ text: 'Version unknown' });
+  }
+
+  if (hasUpdateAvailable(record) && record.latest_version) {
+    facts.push({ text: `latest ${record.latest_version}`, numeric: true, tone: 'accent' });
+  }
+
+  if (record.origin === 'mukade_sandbox') {
+    facts.push({ text: 'Mukade sandbox' });
+  } else if (record.kind === 'portable') {
+    facts.push({ text: 'Portable' });
+  } else if (record.bundled) {
+    facts.push({ text: 'Unmanaged' });
+  }
+
+  if (record.moved) {
+    facts.push({ text: 'Moved folder', tone: 'strong' });
+  } else if (record.interrupted_operation) {
+    facts.push({ text: 'Interrupted lock', tone: 'strong' });
+  } else if (record.home.conflicts.length > 0) {
+    facts.push({ text: 'Home conflict', tone: 'strong' });
+  }
+
+  return facts;
+}
+
+function groupBadge(group: HarnessGroup) {
+  if (group.hasAttention) {
+    return <Badge tone="warning">Attention</Badge>;
+  }
+  if (group.hasUpdate && group.latestVersion) {
+    return <Badge tone="spot">Update {group.latestVersion}</Badge>;
+  }
+  if (group.activeVersion) {
+    return <Badge tone="success">{group.activeVersion}</Badge>;
+  }
+  if (group.installedCount > 0) {
+    return <Badge tone="info">{group.installedCount} found</Badge>;
+  }
+  return <Badge variant="secondary">Not installed</Badge>;
+}
+
 function HarnessCard({
-  entry,
-  selected,
+  group,
+  selectedTarget,
   onSelect,
 }: {
-  entry: HarnessCatalogEntry;
-  selected: boolean;
-  onSelect: (id: HarnessId) => void;
+  group: HarnessGroup;
+  selectedTarget: string | null;
+  onSelect: (target: string) => void;
 }) {
   return (
     <Card
       as="section"
-      title={entry.display}
-      description={entry.homeSummary}
-      end={selected ? <Badge tone="info">Selected</Badge> : <Badge variant="secondary">Catalog</Badge>}
-      onClick={() => onSelect(entry.id)}
+      aria-label={group.display}
+      title={group.display}
+      description={group.homeSummary}
+      end={groupBadge(group)}
     >
-      <DescriptionList
-        aria-label={`${entry.display} summary`}
-        items={[
-          { name: 'Id', value: entry.id, code: true },
-          { name: 'Command', value: entry.command, code: true },
-          { name: 'Methods', value: entry.methods.join(', ') },
-          { name: 'Portable', value: entry.portablePlan },
-        ]}
-      />
+      {group.records.length === 0 ? (
+        <Text variant="muted">No installation data loaded.</Text>
+      ) : (
+        <ItemList aria-label={`${group.display} installations`}>
+          {group.records.map((record) => {
+            const badge = statusBadge(record);
+            const location = record.executable?.path
+              ?? record.folder
+              ?? record.home.path
+              ?? group.homeSummary;
+            return (
+              <ItemRow
+                key={record.target}
+                title={rowTitle(record)}
+                description={location}
+                facts={rowFacts(record)}
+                meta={record.home.exists ? formatBytes(record.home.size_bytes) : undefined}
+                end={
+                  badge.tone
+                    ? <Badge tone={badge.tone}>{badge.label}</Badge>
+                    : <Badge variant="secondary">{badge.label}</Badge>
+                }
+                current={selectedTarget === record.target}
+                onClick={() => onSelect(record.target)}
+              />
+            );
+          })}
+        </ItemList>
+      )}
     </Card>
   );
 }
@@ -50,14 +179,30 @@ export function HarnessesScreen({
   searchRef,
   query,
   onQueryChange,
-  selected,
+  installations,
+  listStatus,
+  listError,
+  checkingUpdates,
+  selectedTarget,
   onSelect,
+  onRetry,
   startup,
 }: HarnessesScreenProps) {
-  const visible = filterHarnesses(HARNESS_CATALOG, query);
-  const subtitle = startup
-    ? `${visible.length} of ${HARNESS_CATALOG.length} harnesses · CLI ${startup.identity.version}`
-    : `${visible.length} of ${HARNESS_CATALOG.length} harnesses`;
+  const groups = groupInstallations(HARNESS_CATALOG, installations, query);
+  const installedRecords = installations.filter(isInstalled);
+  const foundHarnesses = new Set(installedRecords.map((item) => item.harness)).size;
+  const portableCount = installations.filter((item) => item.kind === 'portable').length;
+
+  let subtitle: string;
+  if (listStatus === 'loading' && installations.length === 0) {
+    subtitle = 'Discovering installations…';
+  } else if (query.trim()) {
+    subtitle = `${groups.length} of ${HARNESS_CATALOG.length} harnesses matching "${query.trim()}"`;
+  } else {
+    const portablePart = portableCount > 0 ? ` · ${portableCount} portable` : '';
+    const cliPart = startup ? ` · CLI ${startup.identity.version}` : '';
+    subtitle = `${foundHarnesses} of ${HARNESS_CATALOG.length} harnesses found${portablePart}${cliPart}`;
+  }
 
   return (
     <Panel
@@ -68,8 +213,8 @@ export function HarnessesScreen({
           <Input
             ref={searchRef}
             short="md"
-            aria-label="Filter harnesses"
-            placeholder="Filter by name, id or command"
+            aria-label="Filter harnesses and copies"
+            placeholder="Filter by harness, method or path"
             autoComplete="off"
             spellCheck={false}
             value={query}
@@ -77,37 +222,69 @@ export function HarnessesScreen({
           />
           {query ? (
             <Button variant="ghost" size="sm" onClick={() => onQueryChange('')}>
-              Clear filter
+              Clear
             </Button>
           ) : null}
+          <Button
+            variant="outline"
+            size="sm"
+            command="vago.checkUpdates"
+            loading={checkingUpdates}
+            loadingText="Checking…"
+          >
+            <Icon name="download" />Check updates
+          </Button>
+          <Button variant="outline" size="sm" command="vago.scan">
+            <Icon name="folder" />Scan folder…
+          </Button>
         </Cluster>
       )}
     >
-      {visible.length === 0 ? (
+      {listStatus === 'error' ? (
+        <Column gap="lg" pad="lg">
+          <Note
+            tone="error"
+            title="Could not discover harness installations"
+            actions={(
+              <Button variant="outline" onAction={onRetry}>
+                <Icon name="refresh" />Retry
+              </Button>
+            )}
+          >
+            {listError}
+          </Note>
+        </Column>
+      ) : listStatus === 'loading' && installations.length === 0 ? (
+        <Column gap="lg" pad="lg">
+          <Loading label="Discovering harness installations" immediate>
+            <Grid min="lg" gap="lg">
+              {[0, 1, 2].map((index) => (
+                <Card key={index} pad="lg" gap="md">
+                  <Skeleton width="45%" height={16} />
+                  <Skeleton line width="75%" />
+                  <Skeleton line width="90%" />
+                  <Skeleton line width="60%" />
+                </Card>
+              ))}
+            </Grid>
+          </Loading>
+        </Column>
+      ) : groups.length === 0 ? (
         <Empty
           fill
           icon={<Icon name="search" />}
           title={`No harness matches "${query}"`}
-          description="Clear the filter to see all seven coding-agent harnesses managed by Vago."
+          description="Clear the filter to see all seven coding-agent harnesses and any registered portable copies."
           action={<Button variant="outline" onClick={() => onQueryChange('')}>Show all harnesses</Button>}
         />
       ) : (
         <Column gap="lg" pad="lg">
-          <Note
-            tone="info"
-            announce={false}
-            title="Desktop shell connected to the vago CLI"
-          >
-            <Text as="p">
-              Select any harness card to inspect its catalog entry and planned operations. Live installation discovery (vago list) and system or portable actions plug in as phases 2 to 5 land.
-            </Text>
-          </Note>
           <Grid min="lg" gap="lg">
-            {visible.map((entry) => (
+            {groups.map((group) => (
               <HarnessCard
-                key={entry.id}
-                entry={entry}
-                selected={selected === entry.id}
+                key={group.id}
+                group={group}
+                selectedTarget={selectedTarget}
                 onSelect={onSelect}
               />
             ))}

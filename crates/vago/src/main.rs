@@ -1,4 +1,5 @@
 mod cli;
+mod http;
 
 use std::env;
 use std::ffi::OsString;

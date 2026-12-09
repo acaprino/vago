@@ -23,6 +23,14 @@ impl CmdError {
         }
     }
 
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self {
+            kind: "refused".to_string(),
+            message: message.into(),
+            exit_code: None,
+        }
+    }
+
     pub fn failed(message: impl Into<String>, exit_code: Option<i32>) -> Self {
         Self {
             kind: "failed".to_string(),
