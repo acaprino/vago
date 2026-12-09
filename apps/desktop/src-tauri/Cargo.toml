@@ -20,7 +20,7 @@ tauri-build = { version = "=2.7.4", features = [] }
 [dependencies]
 # Shared suite desktop shell: theme, glass, Snap Layouts, navigation guard, WebView2 recovery and window placement.
 # The tag matches @acaprino/imago in package.json; imago-shell pins tauri to 2.12.5.
-imago-shell = { git = "https://github.com/acaprino/imago", tag = "v0.0.4" }
+imago-shell = { git = "https://github.com/acaprino/imago", tag = "v0.0.5" }
 tauri = { version = "=2.12.5", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
