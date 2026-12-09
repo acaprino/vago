@@ -1,6 +1,6 @@
-// Settings dialog opened from the command palette or actions bar: appearance, glass, zoom and CLI identity.
-import { useGlass, useNotify, useWindow } from '@acaprino/imago';
-import { useCommandPalette } from '@acaprino/sigrid/assemblies';
+// Settings dialog opened from the command palette or actions bar: appearance, glass, zoom, motion, sound and CLI identity.
+import { useGlass, useMotionChoice, useNotify, useSoundChoice, useWindow } from '@acaprino/imago';
+import { MotionChoice, SoundSettings, useCommandPalette } from '@acaprino/sigrid/assemblies';
 import { DescriptionList, Dialog, SettingRow } from '@acaprino/sigrid/components';
 import { Button, Column, Icon, Section, Select, Spacer, Switch } from '@acaprino/sigrid/primitives';
 import { errorText } from '../api.ts';
@@ -15,6 +15,8 @@ interface SettingsDialogProps {
 
 export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogProps) {
   const [glass, setGlass] = useGlass();
+  const [motion, changeMotion] = useMotionChoice();
+  const [sound, changeSound] = useSoundChoice();
   const window_ = useWindow();
   const notify = useNotify();
   const palette = useCommandPalette();
@@ -24,7 +26,7 @@ export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogPr
       open={open}
       onOpenChange={onOpenChange}
       title="Settings"
-      description="Appearance, window controls and CLI identity"
+      description="Appearance, motion, sound and CLI identity"
       width="lg"
       footer={(
         <>
@@ -77,6 +79,12 @@ export function SettingsDialog({ open, onOpenChange, startup }: SettingsDialogPr
               )}
             />
           ) : null}
+        </Section>
+        <Section title="Motion" level={3} icon={<Icon name="play" />}>
+          <MotionChoice value={motion} onChange={changeMotion} />
+        </Section>
+        <Section title="Sound" level={3} icon={<Icon name="notifications" />}>
+          <SoundSettings value={sound} onChange={changeSound} />
         </Section>
         <Section title="Command line" level={3} icon={<Icon name="terminal" />}>
           <DescriptionList
