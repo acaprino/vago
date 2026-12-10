@@ -212,11 +212,29 @@ export function isInstalled(record: InstallationRecord): boolean {
   return record.status !== 'not_found' && record.status !== 'missing';
 }
 
+/** Orders two versions by their numeric parts (`v` prefix ignored); a pre-release comes before its release. */
+export function compareVersions(a: string, b: string): number {
+  const parse = (version: string) => {
+    const [core = '', pre = ''] = version.trim().replace(/^v/i, '').split(/-(.*)/s);
+    return { parts: core.split('.').map((part) => Number.parseInt(part, 10) || 0), pre };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  for (let i = 0; i < Math.max(left.parts.length, right.parts.length); i += 1) {
+    const diff = (left.parts[i] ?? 0) - (right.parts[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  if (left.pre === right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  return left.pre.localeCompare(right.pre, undefined, { numeric: true });
+}
+
 export function hasUpdateAvailable(record: InstallationRecord): boolean {
   return Boolean(
     record.version
     && record.latest_version
-    && record.version !== record.latest_version,
+    && compareVersions(record.version, record.latest_version) < 0,
   );
 }
 
