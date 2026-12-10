@@ -3,6 +3,10 @@
 One section per release, newest first: `## <version>` and what changed for whoever uses the app. The section of the
 version the files hold is the release's notes on GitHub; the pull request into main is refused without it.
 
+## 0.1.3
+
+- Added logos and source credits to the README table of supported harnesses.
+
 ## 0.1.2
 
 - Added a README quick start, CLI reference, and light and dark screenshots of simulated harness installations.

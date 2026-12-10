@@ -67,13 +67,13 @@ All four commands accept `--json`. On Windows, the scan registry defaults to `%L
 
 | Harness | CLI ID |
 | --- | --- |
-| Claude Code | `claude_code` |
-| Codex | `codex` |
-| OpenCode | `opencode` |
-| Pi | `pi` |
-| Hermes Agent | `hermes` |
-| DeepSeek Harness | `deepseek_harness` |
-| Antigravity CLI | `antigravity` |
+| <img src="docs/assets/branding/harnesses/claude-code.svg" height="20" alt=""> Claude Code | `claude_code` |
+| <img src="docs/assets/branding/harnesses/codex.svg" height="20" alt=""> Codex | `codex` |
+| <img src="docs/assets/branding/harnesses/opencode.svg" height="20" alt=""> OpenCode | `opencode` |
+| <img src="docs/assets/branding/harnesses/pi.svg" height="20" alt=""> Pi | `pi` |
+| <img src="docs/assets/branding/harnesses/hermes.png" height="20" alt=""> Hermes Agent | `hermes` |
+| <img src="docs/assets/branding/harnesses/deepseek.svg" height="20" alt=""> DeepSeek Harness | `deepseek_harness` |
+| <img src="docs/assets/branding/harnesses/antigravity.svg" height="20" alt=""> Antigravity CLI | `antigravity` |
 
 > [!NOTE]
 > The current release covers discovery, inspection, registration of existing copies, and version checks. Installing, updating, repairing, cleaning, resetting, and launching copies are planned operations. [Project phases](docs/superpowers/specs/2026-12-08-harness-app-design.md#phases)
@@ -84,8 +84,8 @@ All four commands accept `--json`. On Windows, the scan registry defaults to `%L
 
 For a discovery issue, include the harness ID, OS, Vago version, and a result with local paths redacted. Work goes to `develop`. [Contributor instructions](AGENTS.md) · [Design](docs/superpowers/specs/2026-12-08-harness-app-design.md) · [Harness facts](docs/superpowers/specs/2026-12-08-vago-harness-facts.md) · [Changelog](CHANGELOG.md)
 
+The [cross-application harness tests](https://github.com/acaprino/mukade/blob/develop/docs/verification/harness-support.md) record the most recent verified version of each CLI, including plugin installation, removal and process shutdown.
+
 ## License
 
-[Apache-2.0](LICENSE).
-
-The [cross-application harness tests](https://github.com/acaprino/mukade/blob/develop/docs/verification/harness-support.md) record the most recent verified version of each CLI, including plugin installation, removal and process shutdown.
+[Apache-2.0](LICENSE). See the [harness logo credits](docs/assets/branding/harnesses/README.md) for third-party marks.
