@@ -4,11 +4,12 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
 
-/// Maximum HTTP response size accepted from upstream version feeds (4 MiB).
-const MAX_HTTP_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum HTTP response size accepted from upstream version feeds (32 MiB). npm's abbreviated document of
+/// `@openai/codex` was 6.5 MB on 2026-12-10 and grows with each release.
+const MAX_HTTP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Fetch `url` (HTTPS only) as UTF-8 text with a 10-second timeout and 4 MiB response cap.
+/// Fetch `url` (HTTPS only) as UTF-8 text with a 10-second timeout and 32 MiB response cap.
 pub(crate) fn fetch_text(url: &str, accept: &str) -> Result<String, String> {
     if !url.starts_with("https://") {
         return Err(format!("refusing non-HTTPS URL: {url}"));
