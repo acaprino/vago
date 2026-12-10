@@ -1,7 +1,7 @@
 // Scan folder dialog: runs `vago scan <folder> --json` to discover portable copies and Mukade sandboxes.
 import { useEffect, useRef, useState } from 'react';
-import { Dialog, FormField, Note } from '@acaprino/sigrid/components';
-import { Button, Column, Icon, Input, Spacer, Text } from '@acaprino/sigrid/primitives';
+import { ChangeSummary, Dialog, Disclosure, FormField, Note } from '@acaprino/sigrid/components';
+import { Button, Column, Icon, Input, Spacer, Text, TextList } from '@acaprino/sigrid/primitives';
 import { api, errorText } from '../api.ts';
 import { stripOuterQuotes } from '../state.ts';
 import type { ScanReport } from '../types.ts';
@@ -118,22 +118,20 @@ export function ScanDialog({ open, onOpenChange, onScanned }: ScanDialogProps) {
             }}
           />
         </FormField>
+        <Text role="status" srOnly>
+          {report ? `Portable copies found ${report.found.length}. New registrations ${report.added}. Scan warnings ${warningItems.length}.` : ''}
+        </Text>
         {report ? (
-          <Note
-            tone={report.found.length > 0 ? 'success' : 'info'}
-            title={
-              report.found.length > 0
-                ? `Found ${report.found.length} portable cop${report.found.length === 1 ? 'y' : 'ies'} (${report.added} added)`
-                : 'No portable copies found'
-            }
-            items={foundItems}
-          >
-            <Text as="p">
-              {report.found.length > 0
-                ? 'Registered entries now appear under their harness cards.'
-                : 'No readable vago-portable.json markers or Mukade sandboxes were found in that folder.'}
-            </Text>
-          </Note>
+          <Column gap="sm">
+            <ChangeSummary title="Scan results" icon="folder" changes={[
+              { label: 'Portable copies found', change: String(report.found.length) },
+              { label: 'Registered copies', change: report.added > 0 ? `+${report.added}` : '0', tone: report.added > 0 ? 'good' : 'neutral' },
+              { label: 'Scan warnings', change: String(warningItems.length), tone: warningItems.length ? 'warning' : 'neutral' },
+            ]} />
+            {foundItems?.length ? (
+              <Disclosure label="Discovered copies"><TextList items={foundItems} /></Disclosure>
+            ) : null}
+          </Column>
         ) : null}
         {warningItems.length > 0 ? (
           <Note
