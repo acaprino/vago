@@ -843,9 +843,6 @@ fn resolve_portable_config(
     home_dir: &Path,
     env: &BTreeMap<String, String>,
 ) -> Option<PathBuf> {
-    if harness == "deepseek_harness" {
-        return None;
-    }
     if harness == "opencode" {
         if let Some(xdg) = env.get("XDG_CONFIG_HOME") {
             return Some(PathBuf::from(xdg).join("opencode"));
@@ -877,7 +874,10 @@ fn mukade_sandbox_home_and_config(harness: &str, folder: &Path) -> (PathBuf, Opt
             let h = folder.join("home").join(".pi").join("agent");
             (h.clone(), Some(h))
         }
-        "deepseek_harness" => (folder.join("home").join(".dsh"), None),
+        "deepseek_harness" => {
+            let h = folder.join("home").join(".dsh");
+            (h.clone(), Some(h))
+        }
         "opencode" => (
             folder.join("home").join("share").join("opencode"),
             Some(folder.join("home").join("config").join("opencode")),

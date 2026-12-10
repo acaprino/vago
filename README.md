@@ -87,3 +87,5 @@ For a discovery issue, include the harness ID, OS, Vago version, and a result wi
 ## License
 
 [Apache-2.0](LICENSE).
+
+The [cross-application harness tests](https://github.com/acaprino/mukade/blob/develop/docs/verification/harness-support.md) record the most recent verified version of each CLI, including plugin installation, removal and process shutdown.

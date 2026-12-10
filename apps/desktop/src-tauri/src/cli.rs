@@ -3,6 +3,10 @@
 //! The desktop window links nothing of `vago-core` or `vago`: every read and operation goes
 //! through the `vago` executable packaged beside it (or named by `VAGO_CLI` during development).
 
+#[cfg(windows)]
+#[path = "../../../../crates/vago-core/src/windows_job.rs"]
+mod windows_job;
+
 use crate::error::{CmdError, CmdResult};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -113,50 +117,20 @@ impl CapturedPipe {
     }
 }
 
-#[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
+fn kill_child_tree(child: &mut Child) {
+    #[cfg(unix)]
+    kill_group(child.id());
+    let _ = child.kill();
 }
 
-#[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
-
-#[cfg(windows)]
-fn kill_child_tree(child: &mut Child) {
-    const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
-    let taskkill = std::env::var_os("SystemRoot")
-        .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
-        .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-    let mut cmd = Command::new(taskkill);
-    cmd.args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    if let Ok(mut killer) = cmd.spawn() {
-        let deadline = Instant::now() + TASKKILL_TIMEOUT;
-        loop {
-            match killer.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = killer.kill();
-                    let _ = killer.wait();
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
+#[cfg(unix)]
+fn kill_group(pid: u32) {
+    if let Ok(group) = i32::try_from(pid) {
+        // The spawned command has a private group, including shell wrappers and pipe holders.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
         }
     }
-    let _ = child.kill();
-}
-
-#[cfg(not(windows))]
-fn kill_child_tree(child: &mut Child) {
-    // shortcut: kills only the direct child without libc process-group signals; upgrade if
-    // non-exec shell wrappers leave hanging grandchildren on Unix.
-    let _ = child.kill();
 }
 
 impl Launcher {
@@ -199,22 +173,33 @@ impl Launcher {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        hide_console_window(&mut command);
-
-        let mut child = command.spawn().map_err(|error| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        #[cfg(windows)]
+        let spawned = windows_job::Job::spawn(command);
+        #[cfg(not(windows))]
+        let spawned = command.spawn();
+        let mut job = spawned.map_err(|error| {
             CmdError::failed(
                 format!("{} did not start: {error}", self.program.display()),
                 None,
             )
         })?;
 
+        #[cfg(windows)]
+        let child = job.leader();
+        #[cfg(not(windows))]
+        let child = &mut job;
         let Some(stdout_pipe) = child.stdout.take() else {
-            kill_child_tree(&mut child);
+            kill_child_tree(child);
             let _ = child.wait();
             return Err(CmdError::failed("could not open CLI stdout pipe", None));
         };
         let Some(stderr_pipe) = child.stderr.take() else {
-            kill_child_tree(&mut child);
+            kill_child_tree(child);
             let _ = child.wait();
             return Err(CmdError::failed("could not open CLI stderr pipe", None));
         };
@@ -228,7 +213,7 @@ impl Launcher {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        kill_child_tree(&mut child);
+                        kill_child_tree(child);
                         let _ = child.wait();
                         let drain = Instant::now() + DRAIN_AFTER_EXIT;
                         let _ = out_pipe.take(drain);
@@ -245,7 +230,7 @@ impl Launcher {
                     std::thread::sleep(Duration::from_millis(20));
                 }
                 Err(error) => {
-                    kill_child_tree(&mut child);
+                    kill_child_tree(child);
                     let _ = child.wait();
                     let drain = Instant::now() + DRAIN_AFTER_EXIT;
                     let _ = out_pipe.take(drain);
@@ -258,6 +243,10 @@ impl Launcher {
             }
         };
 
+        #[cfg(unix)]
+        kill_group(child.id());
+        #[cfg(windows)]
+        drop(job);
         let drain_limit = Instant::now() + DRAIN_AFTER_EXIT;
         let (stdout_bytes, stdout_truncated) = out_pipe.take(drain_limit);
         let (stderr_bytes, _) = err_pipe.take(drain_limit);
@@ -497,6 +486,56 @@ mod tests {
             args: vec![OsString::from("-c"), OsString::from(script)],
             env: Vec::new(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_stops_pipe_holders_after_exit_and_timeout() {
+        for (exit, success) in [("exit 0", true), ("exit 7", false), ("sleep 4", false)] {
+            let folder = tempfile::tempdir().unwrap();
+            let marker = folder.path().join("escaped");
+            let mut launcher = fake_launcher("ok");
+            launcher.args = vec![
+                "-c".into(),
+                format!("(sleep 0.6 && touch \"$1\") & {exit}").into(),
+                "sh".into(),
+                marker.as_os_str().into(),
+            ];
+            assert_eq!(launcher.run(Duration::from_millis(300)).is_ok(), success);
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(!marker.exists(), "descendant survived {exit}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_a_successful_windows_command_ends_its_background_helper() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("escaped");
+        let script = temp.path().join("helper.cmd");
+        std::fs::write(
+            &script,
+            "@echo started > \"%VAGO_STARTED%\"\r\n@ping -n 5 127.0.0.1 >nul\r\n@echo escaped > \"%VAGO_MARKER%\"\r\n",
+        )
+        .unwrap();
+        let mut launcher = fake_launcher("ok");
+        launcher.args = vec![
+            "/d".into(),
+            "/c".into(),
+            r#"start "" /b cmd.exe /d /c call "%VAGO_HELPER%" & ping -n 2 127.0.0.1 >nul & echo launched"#.into(),
+        ];
+        launcher.env = vec![
+            ("VAGO_MARKER".into(), marker.as_os_str().into()),
+            ("VAGO_HELPER".into(), script.as_os_str().into()),
+            (
+                "VAGO_STARTED".into(),
+                temp.path().join("started").into_os_string(),
+            ),
+        ];
+        assert_eq!(launcher.run(Duration::from_secs(8)).unwrap(), "launched");
+        assert!(temp.path().join("started").exists());
+        std::thread::sleep(Duration::from_secs(5));
+        assert!(!marker.exists());
     }
 
     #[cfg(windows)]
