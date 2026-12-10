@@ -3,6 +3,14 @@
 One section per release, newest first: `## <version>` and what changed for whoever uses the app. The section of the
 version the files hold is the release's notes on GitHub; the pull request into main is refused without it.
 
+## 0.1.5
+
+- A harness installed once is listed once: OpenCode (npm's launcher and its own program) and Hermes Agent (two launchers in its home) no longer appear twice.
+- An update is offered only for a version newer than the one installed.
+- Update checks no longer fail on large npm feeds, so Codex updates can be checked.
+- The scan of a folder of portable copies ends with a summary.
+- Probes of a harness run isolated from your own configuration, and DeepSeek Harness's configuration folder is shown.
+
 ## 0.1.4
 
 - Enlarged the harness logos and arranged the README's supported harnesses in a multi-row grid.

@@ -242,3 +242,14 @@ test('formatBytes and nearestZoomValue format values predictably', () => {
   assert.equal(nearestZoomValue(1.5), '1.5');
   assert.equal(nearestZoomValue(2.0), '1');
 });
+
+test('an update is offered only for a newer version than the one installed', () => {
+  const at = (version: string, latest: string) => ({ version, latest_version: latest }) as InstallationRecord;
+  assert.equal(hasUpdateAvailable(at('2.1.332', '2.1.337')), true);
+  assert.equal(hasUpdateAvailable(at('2.1.337', '2.1.337')), false);
+  assert.equal(hasUpdateAvailable(at('2.1.341', '2.1.337')), false, 'a newer channel is not behind');
+  assert.equal(hasUpdateAvailable(at('2.1.10', '2.1.9')), false, 'numbers, not text');
+  assert.equal(hasUpdateAvailable(at('0.2.2-rc.5', '0.2.2')), true, 'a pre-release is before its release');
+  assert.equal(hasUpdateAvailable(at('0.2.2', '0.2.2-rc.5')), false);
+  assert.equal(hasUpdateAvailable(at('v0.23.5', '0.23.6')), true);
+});

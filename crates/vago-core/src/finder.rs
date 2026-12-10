@@ -480,6 +480,13 @@ fn find_system_copies(
         .unwrap_or_default();
 
     let mut seen = HashSet::new();
+    // Two launchers of one installation (npm's `.cmd` shim and the package's own executable; two
+    // of Hermes's launchers in its home) are one copy: the first found, PATH before the catalogue.
+    let mut installations = HashSet::new();
+    let mut first_of_installation = |path: &Path| {
+        installation_key(&entry.id, path, &ctx.platform, home_path)
+            .is_none_or(|key| installations.insert(key))
+    };
     // (path, on_path, bundled, shadowed_by_windows_apps)
     let mut system_copies: Vec<(PathBuf, bool, bool, bool)> = Vec::new();
     let mut windows_apps_preceded = false;
@@ -496,7 +503,7 @@ fn find_system_copies(
         }
         let canon = canonicalize_clean(&candidate);
         let key = normalized_key(&canon, &ctx.platform);
-        if seen.insert(key) {
+        if seen.insert(key) && first_of_installation(&candidate) {
             system_copies.push((candidate, true, false, windows_apps_preceded));
         }
     }
@@ -507,7 +514,7 @@ fn find_system_copies(
         }
         let canon = canonicalize_clean(&candidate);
         let key = normalized_key(&canon, &ctx.platform);
-        if seen.insert(key) {
+        if seen.insert(key) && first_of_installation(&candidate) {
             system_copies.push((candidate, false, false, windows_apps_preceded));
         }
     }
@@ -671,6 +678,27 @@ fn find_system_copies(
         record.method = method;
         out.push(record);
     }
+}
+
+/// The installation an executable belongs to, when two paths can name one: the npm package it
+/// runs (a `.cmd` shim and the package's own binary), or, for Hermes Agent, its home, which holds
+/// one installation and more than one launcher of it.
+fn installation_key(
+    harness: &str,
+    path: &Path,
+    platform: &str,
+    home_path: Option<&Path>,
+) -> Option<String> {
+    if let Some(info) = exe::package_info(path) {
+        return Some(format!("npm:{}", normalized_key(&info.dir, platform)));
+    }
+    let home = home_path.filter(|_| harness == "hermes")?;
+    path_starts_with_clean(&canonicalize_clean(path), home, platform).then(|| {
+        format!(
+            "home:{}",
+            normalized_key(&canonicalize_clean(home), platform)
+        )
+    })
 }
 
 fn find_portable_copies(
@@ -1441,6 +1469,76 @@ mod tests {
         assert_eq!(
             detect_method("claude_code", &brew_claude, "macos", &vars, None),
             "unknown"
+        );
+    }
+
+    /// One installation reached by two paths is listed once: OpenCode's npm package, whose shim and
+    /// own executable both lead to it, and Hermes Agent, whose home holds two of its launchers.
+    #[test]
+    fn two_launchers_of_one_installation_are_one_copy() {
+        let dir = TempDir::new("one-install");
+        let pkg = dir
+            .0
+            .join("lib")
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::create_dir_all(pkg.join("dist")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"@opencode/cli","version":"2.5.1","bin":{"opencode":"bin/opencode"}}"#,
+        )
+        .unwrap();
+        std::fs::write(pkg.join("bin").join("opencode"), b"shim").unwrap();
+        std::fs::write(pkg.join("dist").join("opencode"), b"native").unwrap();
+
+        let hermes = dir.0.join(".hermes");
+        let launcher = hermes.join("bin");
+        let venv = hermes.join("hermes-agent").join("venv").join("bin");
+        std::fs::create_dir_all(&launcher).unwrap();
+        std::fs::create_dir_all(&venv).unwrap();
+        std::fs::write(launcher.join("hermes"), b"launcher").unwrap();
+        std::fs::write(venv.join("hermes"), b"venv").unwrap();
+        // Another Hermes outside the home is another installation.
+        let other = dir.0.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("hermes"), b"other").unwrap();
+
+        let mut ctx = empty_ctx(&dir.0, "linux");
+        ctx.path_env = Some(
+            std::env::join_paths([
+                pkg.join("bin").as_path(),
+                pkg.join("dist").as_path(),
+                launcher.as_path(),
+                venv.as_path(),
+                other.as_path(),
+            ])
+            .unwrap(),
+        );
+        let opencode = find_installations(&ctx, Some("opencode")).installations;
+        assert_eq!(opencode.len(), 1, "{opencode:?}");
+        assert!(opencode[0].active);
+        assert_eq!(opencode[0].method, "npm");
+        assert_eq!(
+            opencode[0].executable.as_ref().map(|e| e.path.clone()),
+            Some(
+                canonicalize_clean(&pkg.join("bin").join("opencode"))
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+
+        let hermes = find_installations(&ctx, Some("hermes")).installations;
+        let paths: Vec<String> = hermes
+            .iter()
+            .filter_map(|r| r.executable.as_ref().map(|e| e.path.clone()))
+            .collect();
+        assert_eq!(
+            paths,
+            [launcher.join("hermes"), other.join("hermes")]
+                .map(|p| canonicalize_clean(&p).to_string_lossy().into_owned()),
+            "{hermes:?}"
         );
     }
 

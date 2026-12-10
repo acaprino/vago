@@ -84,7 +84,7 @@ pub struct Entry {
     /// Home folder variable and default path.
     pub home: Home,
     /// Configuration folder (plugins, settings, MCP servers). `None` when unestablished
-    /// (DeepSeek Harness).
+    /// for a catalog entry.
     #[serde(default)]
     pub config: Option<Config>,
     /// Official npm package name when the harness distributes via npm.
@@ -616,8 +616,11 @@ mod tests {
             home_default_on("deepseek_harness", "windows", &v),
             Some(PathBuf::from("/home/user/.dsh"))
         );
-        assert_eq!(config_default_on("deepseek_harness", "linux", &v), None);
-        assert_eq!(config_env("deepseek_harness"), None);
+        assert_eq!(
+            config_default_on("deepseek_harness", "linux", &v),
+            home_default_on("deepseek_harness", "linux", &v)
+        );
+        assert_eq!(config_env("deepseek_harness"), Some("DSH_HOME"));
         assert_eq!(home_env("antigravity"), None);
         assert_eq!(
             home_default_on("antigravity", "windows", &v),
@@ -812,7 +815,7 @@ mod tests {
         );
         assert_eq!(
             config_root_with("deepseek_harness", None, "linux", &v),
-            None
+            Some((PathBuf::from("/home/user/.dsh"), "default"))
         );
         assert_eq!(config_root_with("unknown", None, "linux", &v), None);
     }

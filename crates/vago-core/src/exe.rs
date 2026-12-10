@@ -3,6 +3,10 @@
 //! Resolution order: explicit override -> caller-supplied environment override -> `PATH` ->
 //! catalog well-known install locations -> bare command name.
 
+#[cfg(windows)]
+#[path = "windows_job.rs"]
+mod windows_job;
+
 use crate::catalog;
 use std::ffi::OsStr;
 use std::io::Read;
@@ -425,16 +429,28 @@ pub fn probe_version_with_env(
     if let Ok(cwd) = std::env::current_dir() {
         command.current_dir(cwd);
     }
-    hide_console_window(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
 
     let deadline = Instant::now().checked_add(timeout);
-    let Ok(mut child) = retry_executable_busy(|| command.spawn(), deadline) else {
+    #[cfg(not(windows))]
+    let spawned = retry_executable_busy(|| command.spawn(), deadline);
+    #[cfg(windows)]
+    let spawned = windows_job::Job::spawn(command);
+    let Ok(mut job) = spawned else {
         return VersionProbe {
             version: None,
             succeeded: false,
             placeholder: false,
         };
     };
+    #[cfg(windows)]
+    let child = job.leader();
+    #[cfg(not(windows))]
+    let child = &mut job;
     let stdout = child.stdout.take().map(drain_pipe);
     let stderr = child.stderr.take().map(drain_pipe);
 
@@ -443,20 +459,31 @@ pub fn probe_version_with_env(
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 if deadline.is_some_and(|limit| Instant::now() >= limit) {
-                    kill_child(&mut child);
+                    kill_child(child);
                     let _ = child.wait();
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
             Err(_) => {
-                kill_child(&mut child);
+                kill_child(child);
                 let _ = child.wait();
                 break None;
             }
         }
     };
 
+    #[cfg(unix)]
+    if status.is_some() {
+        // A wrapper may have exited successfully while a background helper holds stdout open.
+        if let Ok(group) = i32::try_from(child.id()) {
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(windows)]
+    drop(job);
     let drain_limit = Instant::now() + DRAIN_AFTER_EXIT;
     let out_bytes = stdout
         .map(|pipe| pipe.take(drain_limit))
@@ -494,10 +521,12 @@ pub fn probe_version_with_env(
     }
 }
 
+#[cfg(any(not(windows), test))]
 const MAX_BUSY_ATTEMPTS: usize = 8;
 
 /// Retry a spawn when Linux returns `ETXTBSY` (`ExecutableFileBusy`) while another thread is
 /// mid-`fork`/`exec` after writing an executable file.
+#[cfg(any(not(windows), test))]
 fn retry_executable_busy<T>(
     mut op: impl FnMut() -> std::io::Result<T>,
     deadline: Option<Instant>,
@@ -524,51 +553,14 @@ fn is_placeholder_output(text: &str) -> bool {
         .contains("native binary not installed")
 }
 
-#[cfg(windows)]
-fn hide_console_window(command: &mut Command) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    command.creation_flags(CREATE_NO_WINDOW);
-}
-
-#[cfg(not(windows))]
-fn hide_console_window(_command: &mut Command) {}
-
-#[cfg(windows)]
 fn kill_child(child: &mut Child) {
-    // A Windows `.cmd` launcher runs under `cmd.exe`, so terminate its process tree first,
-    // bounding how long we wait on `taskkill.exe` so cleanup cannot block indefinitely.
-    const TASKKILL_TIMEOUT: Duration = Duration::from_secs(5);
-    let taskkill = std::env::var_os("SystemRoot")
-        .map(|root| Path::new(&root).join("System32").join("taskkill.exe"))
-        .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
-    let mut cmd = Command::new(taskkill);
-    cmd.args(["/PID", &child.id().to_string(), "/T", "/F"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    hide_console_window(&mut cmd);
-    if let Ok(mut killer) = cmd.spawn() {
-        let deadline = Instant::now() + TASKKILL_TIMEOUT;
-        loop {
-            match killer.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = killer.kill();
-                    let _ = killer.wait();
-                    break;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            }
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // The spawned command has a private group, including shell wrappers and pipe holders.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
         }
     }
-    let _ = child.kill();
-}
-
-#[cfg(not(windows))]
-fn kill_child(child: &mut Child) {
-    // shortcut: kills only the direct child without libc process-group signals; upgrade if
-    // non-exec shell wrappers leave hanging grandchildren on Unix.
     let _ = child.kill();
 }
 
