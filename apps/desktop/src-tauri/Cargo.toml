@@ -1,6 +1,6 @@
 [package]
 name = "vago-desktop"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Desktop window for Vago: find, install, repair, clean, reset and run portable copies of coding-agent harnesses"
 license = "Apache-2.0"
