@@ -65,15 +65,61 @@ All four commands accept `--json`. On Windows, the scan registry defaults to `%L
 
 ## Supported harnesses
 
-| Harness | CLI ID |
-| --- | --- |
-| <img src="docs/assets/branding/harnesses/claude-code.svg" height="20" alt=""> Claude Code | `claude_code` |
-| <img src="docs/assets/branding/harnesses/codex.svg" height="20" alt=""> Codex | `codex` |
-| <img src="docs/assets/branding/harnesses/opencode.svg" height="20" alt=""> OpenCode | `opencode` |
-| <img src="docs/assets/branding/harnesses/pi.svg" height="20" alt=""> Pi | `pi` |
-| <img src="docs/assets/branding/harnesses/hermes.png" height="20" alt=""> Hermes Agent | `hermes` |
-| <img src="docs/assets/branding/harnesses/deepseek.svg" height="20" alt=""> DeepSeek Harness | `deepseek_harness` |
-| <img src="docs/assets/branding/harnesses/antigravity.svg" height="20" alt=""> Antigravity CLI | `antigravity` |
+<table>
+  <tr>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/claude-code.svg" height="52" alt=""><br>
+      <strong>Claude Code</strong><br>
+      <code>claude_code</code>
+      <br><br>
+    </td>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/codex.svg" height="52" alt=""><br>
+      <strong>Codex</strong><br>
+      <code>codex</code>
+      <br><br>
+    </td>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/opencode.svg" height="52" alt=""><br>
+      <strong>OpenCode</strong><br>
+      <code>opencode</code>
+      <br><br>
+    </td>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/pi.svg" height="52" alt=""><br>
+      <strong>Pi</strong><br>
+      <code>pi</code>
+      <br><br>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/hermes.png" height="52" alt=""><br>
+      <strong>Hermes Agent</strong><br>
+      <code>hermes</code>
+      <br><br>
+    </td>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/deepseek.svg" height="52" alt=""><br>
+      <strong>DeepSeek Harness</strong><br>
+      <code>deepseek_harness</code>
+      <br><br>
+    </td>
+    <td align="center" valign="top" width="164">
+      <br>
+      <img src="docs/assets/branding/harnesses/antigravity.svg" height="52" alt=""><br>
+      <strong>Antigravity CLI</strong><br>
+      <code>antigravity</code>
+      <br><br>
+    </td>
+  </tr>
+</table>
 
 > [!NOTE]
 > The current release covers discovery, inspection, registration of existing copies, and version checks. Installing, updating, repairing, cleaning, resetting, and launching copies are planned operations. [Project phases](docs/superpowers/specs/2026-12-08-harness-app-design.md#phases)

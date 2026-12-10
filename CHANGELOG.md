@@ -3,6 +3,10 @@
 One section per release, newest first: `## <version>` and what changed for whoever uses the app. The section of the
 version the files hold is the release's notes on GitHub; the pull request into main is refused without it.
 
+## 0.1.4
+
+- Enlarged the harness logos and arranged the README's supported harnesses in a multi-row grid.
+
 ## 0.1.3
 
 - Added logos and source credits to the README table of supported harnesses.
